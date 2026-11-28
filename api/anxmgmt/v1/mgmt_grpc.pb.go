@@ -46,6 +46,9 @@ const (
 	Management_LinkStats_FullMethodName            = "/anx.mgmt.v1.Management/LinkStats"
 	Management_SetLinkRoutes_FullMethodName        = "/anx.mgmt.v1.Management/SetLinkRoutes"
 	Management_SetReverseDials_FullMethodName      = "/anx.mgmt.v1.Management/SetReverseDials"
+	Management_GetServerKeys_FullMethodName        = "/anx.mgmt.v1.Management/GetServerKeys"
+	Management_RotateServerKey_FullMethodName      = "/anx.mgmt.v1.Management/RotateServerKey"
+	Management_ReloadServerKeys_FullMethodName     = "/anx.mgmt.v1.Management/ReloadServerKeys"
 )
 
 // ManagementClient is the client API for Management service.
@@ -81,6 +84,12 @@ type ManagementClient interface {
 	SetLinkRoutes(ctx context.Context, in *SetLinkRoutesRequest, opts ...grpc.CallOption) (*SetLinkRoutesResponse, error)
 	// Egress side: keep idle outbound connections to a rendezvous node so the egress needs no listening port.
 	SetReverseDials(ctx context.Context, in *SetReverseDialsRequest, opts ...grpc.CallOption) (*SetReverseDialsResponse, error)
+	// Long-term server key rotation: the new key is generated on the node and never leaves it.
+	GetServerKeys(ctx context.Context, in *GetServerKeysRequest, opts ...grpc.CallOption) (*GetServerKeysResponse, error)
+	RotateServerKey(ctx context.Context, in *RotateServerKeyRequest, opts ...grpc.CallOption) (*RotateServerKeyResponse, error)
+	// After the key file was rotated by another process or by `anx-server rotate-key`, make this
+	// process read it again. Existing connections stay up.
+	ReloadServerKeys(ctx context.Context, in *ReloadServerKeysRequest, opts ...grpc.CallOption) (*ReloadServerKeysResponse, error)
 }
 
 type managementClient struct {
@@ -291,6 +300,36 @@ func (c *managementClient) SetReverseDials(ctx context.Context, in *SetReverseDi
 	return out, nil
 }
 
+func (c *managementClient) GetServerKeys(ctx context.Context, in *GetServerKeysRequest, opts ...grpc.CallOption) (*GetServerKeysResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetServerKeysResponse)
+	err := c.cc.Invoke(ctx, Management_GetServerKeys_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *managementClient) RotateServerKey(ctx context.Context, in *RotateServerKeyRequest, opts ...grpc.CallOption) (*RotateServerKeyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RotateServerKeyResponse)
+	err := c.cc.Invoke(ctx, Management_RotateServerKey_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *managementClient) ReloadServerKeys(ctx context.Context, in *ReloadServerKeysRequest, opts ...grpc.CallOption) (*ReloadServerKeysResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReloadServerKeysResponse)
+	err := c.cc.Invoke(ctx, Management_ReloadServerKeys_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ManagementServer is the server API for Management service.
 // All implementations must embed UnimplementedManagementServer
 // for forward compatibility.
@@ -324,6 +363,12 @@ type ManagementServer interface {
 	SetLinkRoutes(context.Context, *SetLinkRoutesRequest) (*SetLinkRoutesResponse, error)
 	// Egress side: keep idle outbound connections to a rendezvous node so the egress needs no listening port.
 	SetReverseDials(context.Context, *SetReverseDialsRequest) (*SetReverseDialsResponse, error)
+	// Long-term server key rotation: the new key is generated on the node and never leaves it.
+	GetServerKeys(context.Context, *GetServerKeysRequest) (*GetServerKeysResponse, error)
+	RotateServerKey(context.Context, *RotateServerKeyRequest) (*RotateServerKeyResponse, error)
+	// After the key file was rotated by another process or by `anx-server rotate-key`, make this
+	// process read it again. Existing connections stay up.
+	ReloadServerKeys(context.Context, *ReloadServerKeysRequest) (*ReloadServerKeysResponse, error)
 	mustEmbedUnimplementedManagementServer()
 }
 
@@ -393,6 +438,15 @@ func (UnimplementedManagementServer) SetLinkRoutes(context.Context, *SetLinkRout
 }
 func (UnimplementedManagementServer) SetReverseDials(context.Context, *SetReverseDialsRequest) (*SetReverseDialsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetReverseDials not implemented")
+}
+func (UnimplementedManagementServer) GetServerKeys(context.Context, *GetServerKeysRequest) (*GetServerKeysResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetServerKeys not implemented")
+}
+func (UnimplementedManagementServer) RotateServerKey(context.Context, *RotateServerKeyRequest) (*RotateServerKeyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RotateServerKey not implemented")
+}
+func (UnimplementedManagementServer) ReloadServerKeys(context.Context, *ReloadServerKeysRequest) (*ReloadServerKeysResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReloadServerKeys not implemented")
 }
 func (UnimplementedManagementServer) mustEmbedUnimplementedManagementServer() {}
 func (UnimplementedManagementServer) testEmbeddedByValue()                    {}
@@ -775,6 +829,60 @@ func _Management_SetReverseDials_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Management_GetServerKeys_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetServerKeysRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ManagementServer).GetServerKeys(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Management_GetServerKeys_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ManagementServer).GetServerKeys(ctx, req.(*GetServerKeysRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Management_RotateServerKey_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RotateServerKeyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ManagementServer).RotateServerKey(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Management_RotateServerKey_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ManagementServer).RotateServerKey(ctx, req.(*RotateServerKeyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Management_ReloadServerKeys_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReloadServerKeysRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ManagementServer).ReloadServerKeys(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Management_ReloadServerKeys_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ManagementServer).ReloadServerKeys(ctx, req.(*ReloadServerKeysRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Management_ServiceDesc is the grpc.ServiceDesc for Management service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -861,6 +969,18 @@ var Management_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SetReverseDials",
 			Handler:    _Management_SetReverseDials_Handler,
+		},
+		{
+			MethodName: "GetServerKeys",
+			Handler:    _Management_GetServerKeys_Handler,
+		},
+		{
+			MethodName: "RotateServerKey",
+			Handler:    _Management_RotateServerKey_Handler,
+		},
+		{
+			MethodName: "ReloadServerKeys",
+			Handler:    _Management_ReloadServerKeys_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

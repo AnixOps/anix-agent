@@ -42,6 +42,8 @@ github.com/AdamSLevy/jsonrpc2/v14 v14.1.0 h1:Dy3M9aegiI7d7PF1LUdjbVigJReo+QOceYs
 github.com/AdamSLevy/jsonrpc2/v14 v14.1.0/go.mod h1:ZakZtbCXxCz82NJvq7MoREtiQesnDfrtF6RFUGzQfLo=
 github.com/AnixOps/anix-control/sdk v0.0.0-20261104145622-7fa02e4615dd h1:oLM/5Q6BKNVk6fi7iSysi4DPqEYI3LjqVD+JWShAkNQ=
 github.com/AnixOps/anix-control/sdk v0.0.0-20261104145622-7fa02e4615dd/go.mod h1:2Z7DJrKa4YOmwwglq0ksSenDEgS/FOqCboXkVYIJ0ek=
+github.com/AnixOps/anix-control/sdk v0.0.0-20261128194133-df516eaeaa11 h1:5TCBXqwiCwIcDnCkjrvJr2JoaNF04pxyKcoyHMhJgzA=
+github.com/AnixOps/anix-control/sdk v0.0.0-20261128194133-df516eaeaa11/go.mod h1:Lugo88swhGiklCgWl2q6uTkVw0i/eq8NX6L81agyjEI=
 github.com/Azure/azure-sdk-for-go v68.0.0+incompatible h1:fcYLmCpyNYRnvJbPerq7U0hS+6+I79yEDJBqVNcqUzU=
 github.com/Azure/azure-sdk-for-go v68.0.0+incompatible/go.mod h1:9XXNKU+eRnpl9moKnB4QOLf1HestfXbmab5FXxiDBjc=
 github.com/Azure/azure-sdk-for-go/sdk/azcore v1.18.1 h1:Wc1ml6QlJs2BHQ/9Bqu1jiyggbsSjramq2oUmp5WeIo=

@@ -37,8 +37,10 @@ type User struct {
 	// 0 = unlimited.
 	SpeedLimitBps uint64 `protobuf:"varint,3,opt,name=speed_limit_bps,json=speedLimitBps,proto3" json:"speed_limit_bps,omitempty"`
 	DeviceLimit   uint32 `protobuf:"varint,4,opt,name=device_limit,json=deviceLimit,proto3" json:"device_limit,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Replaces this user's allowed LAN IP:port targets. Empty clears; not persisted.
+	PrivateTargets []string `protobuf:"bytes,5,rep,name=private_targets,json=privateTargets,proto3" json:"private_targets,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *User) Reset() {
@@ -97,6 +99,13 @@ func (x *User) GetDeviceLimit() uint32 {
 		return x.DeviceLimit
 	}
 	return 0
+}
+
+func (x *User) GetPrivateTargets() []string {
+	if x != nil {
+		return x.PrivateTargets
+	}
+	return nil
 }
 
 type AddUsersRequest struct {
@@ -567,8 +576,11 @@ func (x *GetOnlineResponse) GetOnline() []*UserOnline {
 type RealityJacket struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Fallback target host:port.
-	Dest          string   `protobuf:"bytes,1,opt,name=dest,proto3" json:"dest,omitempty"`
-	ServerNames   []string `protobuf:"bytes,2,rep,name=server_names,json=serverNames,proto3" json:"server_names,omitempty"`
+	Dest        string   `protobuf:"bytes,1,opt,name=dest,proto3" json:"dest,omitempty"`
+	ServerNames []string `protobuf:"bytes,2,rep,name=server_names,json=serverNames,proto3" json:"server_names,omitempty"`
+	// Backup fallback targets (host:port), in order. When the target in use keeps failing the
+	// node moves to the next one and wraps around to dest. Setting the list starts again from dest.
+	BackupDests   []string `protobuf:"bytes,3,rep,name=backup_dests,json=backupDests,proto3" json:"backup_dests,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -613,6 +625,13 @@ func (x *RealityJacket) GetDest() string {
 func (x *RealityJacket) GetServerNames() []string {
 	if x != nil {
 		return x.ServerNames
+	}
+	return nil
+}
+
+func (x *RealityJacket) GetBackupDests() []string {
+	if x != nil {
+		return x.BackupDests
 	}
 	return nil
 }
@@ -1113,11 +1132,65 @@ type StatsResponse struct {
 	HandshakeFailures uint64                 `protobuf:"varint,1,opt,name=handshake_failures,json=handshakeFailures,proto3" json:"handshake_failures,omitempty"`
 	Fallbacks         uint64                 `protobuf:"varint,2,opt,name=fallbacks,proto3" json:"fallbacks,omitempty"`
 	ReplayRejects     uint64                 `protobuf:"varint,3,opt,name=replay_rejects,json=replayRejects,proto3" json:"replay_rejects,omitempty"`
-	ProbeSignatures   uint64                 `protobuf:"varint,4,opt,name=probe_signatures,json=probeSignatures,proto3" json:"probe_signatures,omitempty"`
-	Regions           []*RegionStat          `protobuf:"bytes,5,rep,name=regions,proto3" json:"regions,omitempty"`
-	Udp               *UdpRelayStats         `protobuf:"bytes,6,opt,name=udp,proto3" json:"udp,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Connections with a plaintext-layer anomaly after a valid first packet (a second
+	// ChangeCipherSpec or later, a malformed ChangeCipherSpec, a plaintext handshake / alert
+	// record, an unknown content type, an undecryptable record, a bad record header); one per
+	// connection.
+	ProbeSignatures uint64         `protobuf:"varint,4,opt,name=probe_signatures,json=probeSignatures,proto3" json:"probe_signatures,omitempty"`
+	Regions         []*RegionStat  `protobuf:"bytes,5,rep,name=regions,proto3" json:"regions,omitempty"`
+	Udp             *UdpRelayStats `protobuf:"bytes,6,opt,name=udp,proto3" json:"udp,omitempty"`
+	// The same ClientHello seen again inside the time window (replayed first packet).
+	HelloReplays uint64 `protobuf:"varint,7,opt,name=hello_replays,json=helloReplays,proto3" json:"hello_replays,omitempty"`
+	// First packets with a timestamp older than this process start (replayed after a restart).
+	HelloStale uint64 `protobuf:"varint,8,opt,name=hello_stale,json=helloStale,proto3" json:"hello_stale,omitempty"`
+	// Handshakes that timed out waiting for the client's Finished.
+	HandshakeTimeouts uint64 `protobuf:"varint,9,opt,name=handshake_timeouts,json=handshakeTimeouts,proto3" json:"handshake_timeouts,omitempty"`
+	// Fatal TLS alerts the server itself sent.
+	HandshakeAlerts uint64 `protobuf:"varint,10,opt,name=handshake_alerts,json=handshakeAlerts,proto3" json:"handshake_alerts,omitempty"`
+	// Handshake-failure reactions that came from mirroring the fallback target.
+	DestMirrored uint64 `protobuf:"varint,11,opt,name=dest_mirrored,json=destMirrored,proto3" json:"dest_mirrored,omitempty"`
+	// Authenticated connections handed to the fallback target as-is because its answer could
+	// not be borrowed (a HelloRetryRequest, or not TLS 1.3). Non-zero means the target must be
+	// replaced.
+	DestUnsuitable uint64 `protobuf:"varint,12,opt,name=dest_unsuitable,json=destUnsuitable,proto3" json:"dest_unsuitable,omitempty"`
+	// Handshakes whose server flight had a record-length target (the fallback target's own
+	// answer, or the configured profile) that could not be met, and went out unaligned.
+	// Persistently non-zero means the target's flight is shorter than the node's.
+	FlightUnaligned uint64 `protobuf:"varint,13,opt,name=flight_unaligned,json=flightUnaligned,proto3" json:"flight_unaligned,omitempty"`
+	// Failed connections to the fallback target (including timeouts), and connections on which
+	// its ServerHello never arrived.
+	DestConnectFailures uint64 `protobuf:"varint,14,opt,name=dest_connect_failures,json=destConnectFailures,proto3" json:"dest_connect_failures,omitempty"`
+	// Handshakes during which the connection to the fallback target was lost while waiting.
+	MirrorLost uint64 `protobuf:"varint,15,opt,name=mirror_lost,json=mirrorLost,proto3" json:"mirror_lost,omitempty"`
+	// Times the node moved to another fallback target; dest_active is the one in use (empty
+	// when none is configured).
+	DestSwitches uint64 `protobuf:"varint,16,opt,name=dest_switches,json=destSwitches,proto3" json:"dest_switches,omitempty"`
+	DestActive   string `protobuf:"bytes,17,opt,name=dest_active,json=destActive,proto3" json:"dest_active,omitempty"`
+	// Time from handing the ClientHello to the fallback target until its ServerHello is read:
+	// sample count and p50 / p90 / p99 in milliseconds (histogram bucket upper bounds; above
+	// 5000 reads 10000). Cleared together with the counters on reset.
+	DestHelloWaitCount uint64 `protobuf:"varint,18,opt,name=dest_hello_wait_count,json=destHelloWaitCount,proto3" json:"dest_hello_wait_count,omitempty"`
+	DestHelloWaitP50Ms uint64 `protobuf:"varint,19,opt,name=dest_hello_wait_p50_ms,json=destHelloWaitP50Ms,proto3" json:"dest_hello_wait_p50_ms,omitempty"`
+	DestHelloWaitP90Ms uint64 `protobuf:"varint,20,opt,name=dest_hello_wait_p90_ms,json=destHelloWaitP90Ms,proto3" json:"dest_hello_wait_p90_ms,omitempty"`
+	DestHelloWaitP99Ms uint64 `protobuf:"varint,21,opt,name=dest_hello_wait_p99_ms,json=destHelloWaitP99Ms,proto3" json:"dest_hello_wait_p99_ms,omitempty"`
+	// Logins accepted with the first-generation handshake (all listeners of this process).
+	// Once it stops growing, `min_wire_gen` can be raised to 2.
+	AuthGen1 uint64 `protobuf:"varint,40,opt,name=auth_gen1,json=authGen1,proto3" json:"auth_gen1,omitempty"`
+	// Logins accepted with the previous long-term key while it is still accepted (all listeners of
+	// this process). Once it stops growing, every client has moved to the new public key.
+	AuthPrevKey uint64 `protobuf:"varint,41,opt,name=auth_prev_key,json=authPrevKey,proto3" json:"auth_prev_key,omitempty"`
+	// TLS session resumption on the `reality` jacket. resumed: handshakes completed by resuming a
+	// session ticket. resume_declined: a ticket was offered by a known user but not accepted
+	// (unknown, expired or issued to another user), so a full handshake followed; grows for a while
+	// after a restart. resume_replays: a known ticket arrived on a connection that did not pass
+	// the first check, and the node answered it as a resumption. tickets_cached: tickets the node
+	// currently remembers (not cleared on reset).
+	Resumed        uint64 `protobuf:"varint,50,opt,name=resumed,proto3" json:"resumed,omitempty"`
+	ResumeDeclined uint64 `protobuf:"varint,51,opt,name=resume_declined,json=resumeDeclined,proto3" json:"resume_declined,omitempty"`
+	ResumeReplays  uint64 `protobuf:"varint,52,opt,name=resume_replays,json=resumeReplays,proto3" json:"resume_replays,omitempty"`
+	TicketsCached  uint64 `protobuf:"varint,53,opt,name=tickets_cached,json=ticketsCached,proto3" json:"tickets_cached,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *StatsResponse) Reset() {
@@ -1192,6 +1265,473 @@ func (x *StatsResponse) GetUdp() *UdpRelayStats {
 	return nil
 }
 
+func (x *StatsResponse) GetHelloReplays() uint64 {
+	if x != nil {
+		return x.HelloReplays
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetHelloStale() uint64 {
+	if x != nil {
+		return x.HelloStale
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetHandshakeTimeouts() uint64 {
+	if x != nil {
+		return x.HandshakeTimeouts
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetHandshakeAlerts() uint64 {
+	if x != nil {
+		return x.HandshakeAlerts
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetDestMirrored() uint64 {
+	if x != nil {
+		return x.DestMirrored
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetDestUnsuitable() uint64 {
+	if x != nil {
+		return x.DestUnsuitable
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetFlightUnaligned() uint64 {
+	if x != nil {
+		return x.FlightUnaligned
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetDestConnectFailures() uint64 {
+	if x != nil {
+		return x.DestConnectFailures
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetMirrorLost() uint64 {
+	if x != nil {
+		return x.MirrorLost
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetDestSwitches() uint64 {
+	if x != nil {
+		return x.DestSwitches
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetDestActive() string {
+	if x != nil {
+		return x.DestActive
+	}
+	return ""
+}
+
+func (x *StatsResponse) GetDestHelloWaitCount() uint64 {
+	if x != nil {
+		return x.DestHelloWaitCount
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetDestHelloWaitP50Ms() uint64 {
+	if x != nil {
+		return x.DestHelloWaitP50Ms
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetDestHelloWaitP90Ms() uint64 {
+	if x != nil {
+		return x.DestHelloWaitP90Ms
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetDestHelloWaitP99Ms() uint64 {
+	if x != nil {
+		return x.DestHelloWaitP99Ms
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetAuthGen1() uint64 {
+	if x != nil {
+		return x.AuthGen1
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetAuthPrevKey() uint64 {
+	if x != nil {
+		return x.AuthPrevKey
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetResumed() uint64 {
+	if x != nil {
+		return x.Resumed
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetResumeDeclined() uint64 {
+	if x != nil {
+		return x.ResumeDeclined
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetResumeReplays() uint64 {
+	if x != nil {
+		return x.ResumeReplays
+	}
+	return 0
+}
+
+func (x *StatsResponse) GetTicketsCached() uint64 {
+	if x != nil {
+		return x.TicketsCached
+	}
+	return 0
+}
+
+// Long-term server key ring. Keys are in the text form that goes into client configuration.
+type ServerKeyState struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	PublicKey string                 `protobuf:"bytes,1,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	// The previous key while it is still accepted; empty and 0 when there is none.
+	PreviousPublicKey   string `protobuf:"bytes,2,opt,name=previous_public_key,json=previousPublicKey,proto3" json:"previous_public_key,omitempty"`
+	PreviousExpiresUnix uint64 `protobuf:"varint,3,opt,name=previous_expires_unix,json=previousExpiresUnix,proto3" json:"previous_expires_unix,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *ServerKeyState) Reset() {
+	*x = ServerKeyState{}
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ServerKeyState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ServerKeyState) ProtoMessage() {}
+
+func (x *ServerKeyState) ProtoReflect() protoreflect.Message {
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ServerKeyState.ProtoReflect.Descriptor instead.
+func (*ServerKeyState) Descriptor() ([]byte, []int) {
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *ServerKeyState) GetPublicKey() string {
+	if x != nil {
+		return x.PublicKey
+	}
+	return ""
+}
+
+func (x *ServerKeyState) GetPreviousPublicKey() string {
+	if x != nil {
+		return x.PreviousPublicKey
+	}
+	return ""
+}
+
+func (x *ServerKeyState) GetPreviousExpiresUnix() uint64 {
+	if x != nil {
+		return x.PreviousExpiresUnix
+	}
+	return 0
+}
+
+type GetServerKeysRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetServerKeysRequest) Reset() {
+	*x = GetServerKeysRequest{}
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetServerKeysRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetServerKeysRequest) ProtoMessage() {}
+
+func (x *GetServerKeysRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetServerKeysRequest.ProtoReflect.Descriptor instead.
+func (*GetServerKeysRequest) Descriptor() ([]byte, []int) {
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{22}
+}
+
+type GetServerKeysResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Keys          *ServerKeyState        `protobuf:"bytes,1,opt,name=keys,proto3" json:"keys,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetServerKeysResponse) Reset() {
+	*x = GetServerKeysResponse{}
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetServerKeysResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetServerKeysResponse) ProtoMessage() {}
+
+func (x *GetServerKeysResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetServerKeysResponse.ProtoReflect.Descriptor instead.
+func (*GetServerKeysResponse) Descriptor() ([]byte, []int) {
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *GetServerKeysResponse) GetKeys() *ServerKeyState {
+	if x != nil {
+		return x.Keys
+	}
+	return nil
+}
+
+type RotateServerKeyRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// How long the previous key stays accepted; 0 = 604800 (7 days), at most 2592000 (30 days).
+	GraceSecs     uint32 `protobuf:"varint,1,opt,name=grace_secs,json=graceSecs,proto3" json:"grace_secs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RotateServerKeyRequest) Reset() {
+	*x = RotateServerKeyRequest{}
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RotateServerKeyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RotateServerKeyRequest) ProtoMessage() {}
+
+func (x *RotateServerKeyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RotateServerKeyRequest.ProtoReflect.Descriptor instead.
+func (*RotateServerKeyRequest) Descriptor() ([]byte, []int) {
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *RotateServerKeyRequest) GetGraceSecs() uint32 {
+	if x != nil {
+		return x.GraceSecs
+	}
+	return 0
+}
+
+type RotateServerKeyResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Keys          *ServerKeyState        `protobuf:"bytes,1,opt,name=keys,proto3" json:"keys,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RotateServerKeyResponse) Reset() {
+	*x = RotateServerKeyResponse{}
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RotateServerKeyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RotateServerKeyResponse) ProtoMessage() {}
+
+func (x *RotateServerKeyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RotateServerKeyResponse.ProtoReflect.Descriptor instead.
+func (*RotateServerKeyResponse) Descriptor() ([]byte, []int) {
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *RotateServerKeyResponse) GetKeys() *ServerKeyState {
+	if x != nil {
+		return x.Keys
+	}
+	return nil
+}
+
+type ReloadServerKeysRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReloadServerKeysRequest) Reset() {
+	*x = ReloadServerKeysRequest{}
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReloadServerKeysRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReloadServerKeysRequest) ProtoMessage() {}
+
+func (x *ReloadServerKeysRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReloadServerKeysRequest.ProtoReflect.Descriptor instead.
+func (*ReloadServerKeysRequest) Descriptor() ([]byte, []int) {
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{26}
+}
+
+type ReloadServerKeysResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Keys  *ServerKeyState        `protobuf:"bytes,1,opt,name=keys,proto3" json:"keys,omitempty"`
+	// True when this call changed the keys in memory.
+	Changed       bool `protobuf:"varint,2,opt,name=changed,proto3" json:"changed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReloadServerKeysResponse) Reset() {
+	*x = ReloadServerKeysResponse{}
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReloadServerKeysResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReloadServerKeysResponse) ProtoMessage() {}
+
+func (x *ReloadServerKeysResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReloadServerKeysResponse.ProtoReflect.Descriptor instead.
+func (*ReloadServerKeysResponse) Descriptor() ([]byte, []int) {
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *ReloadServerKeysResponse) GetKeys() *ServerKeyState {
+	if x != nil {
+		return x.Keys
+	}
+	return nil
+}
+
+func (x *ReloadServerKeysResponse) GetChanged() bool {
+	if x != nil {
+		return x.Changed
+	}
+	return false
+}
+
 type Listener struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Address string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
@@ -1203,7 +1743,7 @@ type Listener struct {
 
 func (x *Listener) Reset() {
 	*x = Listener{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[21]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1215,7 +1755,7 @@ func (x *Listener) String() string {
 func (*Listener) ProtoMessage() {}
 
 func (x *Listener) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[21]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1228,7 +1768,7 @@ func (x *Listener) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Listener.ProtoReflect.Descriptor instead.
 func (*Listener) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{21}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *Listener) GetAddress() string {
@@ -1254,7 +1794,7 @@ type RotateListenersRequest struct {
 
 func (x *RotateListenersRequest) Reset() {
 	*x = RotateListenersRequest{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[22]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1266,7 +1806,7 @@ func (x *RotateListenersRequest) String() string {
 func (*RotateListenersRequest) ProtoMessage() {}
 
 func (x *RotateListenersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[22]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1279,7 +1819,7 @@ func (x *RotateListenersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateListenersRequest.ProtoReflect.Descriptor instead.
 func (*RotateListenersRequest) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{22}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *RotateListenersRequest) GetListeners() []*Listener {
@@ -1298,7 +1838,7 @@ type RotateListenersResponse struct {
 
 func (x *RotateListenersResponse) Reset() {
 	*x = RotateListenersResponse{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[23]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1310,7 +1850,7 @@ func (x *RotateListenersResponse) String() string {
 func (*RotateListenersResponse) ProtoMessage() {}
 
 func (x *RotateListenersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[23]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1323,7 +1863,7 @@ func (x *RotateListenersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateListenersResponse.ProtoReflect.Descriptor instead.
 func (*RotateListenersResponse) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{23}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *RotateListenersResponse) GetActive() []*Listener {
@@ -1343,7 +1883,7 @@ type SetIngressPoolRequest struct {
 
 func (x *SetIngressPoolRequest) Reset() {
 	*x = SetIngressPoolRequest{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[24]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1355,7 +1895,7 @@ func (x *SetIngressPoolRequest) String() string {
 func (*SetIngressPoolRequest) ProtoMessage() {}
 
 func (x *SetIngressPoolRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[24]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1368,7 +1908,7 @@ func (x *SetIngressPoolRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetIngressPoolRequest.ProtoReflect.Descriptor instead.
 func (*SetIngressPoolRequest) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{24}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *SetIngressPoolRequest) GetAddresses() []string {
@@ -1386,7 +1926,7 @@ type SetIngressPoolResponse struct {
 
 func (x *SetIngressPoolResponse) Reset() {
 	*x = SetIngressPoolResponse{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[25]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1398,7 +1938,7 @@ func (x *SetIngressPoolResponse) String() string {
 func (*SetIngressPoolResponse) ProtoMessage() {}
 
 func (x *SetIngressPoolResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[25]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1411,7 +1951,7 @@ func (x *SetIngressPoolResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetIngressPoolResponse.ProtoReflect.Descriptor instead.
 func (*SetIngressPoolResponse) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{25}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{32}
 }
 
 type IssueDeviceRequest struct {
@@ -1426,7 +1966,7 @@ type IssueDeviceRequest struct {
 
 func (x *IssueDeviceRequest) Reset() {
 	*x = IssueDeviceRequest{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[26]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1438,7 +1978,7 @@ func (x *IssueDeviceRequest) String() string {
 func (*IssueDeviceRequest) ProtoMessage() {}
 
 func (x *IssueDeviceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[26]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1451,7 +1991,7 @@ func (x *IssueDeviceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IssueDeviceRequest.ProtoReflect.Descriptor instead.
 func (*IssueDeviceRequest) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{26}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *IssueDeviceRequest) GetUserId() []byte {
@@ -1485,7 +2025,7 @@ type IssueDeviceResponse struct {
 
 func (x *IssueDeviceResponse) Reset() {
 	*x = IssueDeviceResponse{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[27]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1497,7 +2037,7 @@ func (x *IssueDeviceResponse) String() string {
 func (*IssueDeviceResponse) ProtoMessage() {}
 
 func (x *IssueDeviceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[27]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1510,7 +2050,7 @@ func (x *IssueDeviceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IssueDeviceResponse.ProtoReflect.Descriptor instead.
 func (*IssueDeviceResponse) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{27}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *IssueDeviceResponse) GetDeviceId() []byte {
@@ -1536,7 +2076,7 @@ type RevokeDeviceRequest struct {
 
 func (x *RevokeDeviceRequest) Reset() {
 	*x = RevokeDeviceRequest{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[28]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1548,7 +2088,7 @@ func (x *RevokeDeviceRequest) String() string {
 func (*RevokeDeviceRequest) ProtoMessage() {}
 
 func (x *RevokeDeviceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[28]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1561,7 +2101,7 @@ func (x *RevokeDeviceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeDeviceRequest.ProtoReflect.Descriptor instead.
 func (*RevokeDeviceRequest) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{28}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *RevokeDeviceRequest) GetDeviceId() []byte {
@@ -1579,7 +2119,7 @@ type RevokeDeviceResponse struct {
 
 func (x *RevokeDeviceResponse) Reset() {
 	*x = RevokeDeviceResponse{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[29]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1591,7 +2131,7 @@ func (x *RevokeDeviceResponse) String() string {
 func (*RevokeDeviceResponse) ProtoMessage() {}
 
 func (x *RevokeDeviceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[29]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1604,7 +2144,7 @@ func (x *RevokeDeviceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeDeviceResponse.ProtoReflect.Descriptor instead.
 func (*RevokeDeviceResponse) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{29}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{36}
 }
 
 type ListDevicesRequest struct {
@@ -1616,7 +2156,7 @@ type ListDevicesRequest struct {
 
 func (x *ListDevicesRequest) Reset() {
 	*x = ListDevicesRequest{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[30]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1628,7 +2168,7 @@ func (x *ListDevicesRequest) String() string {
 func (*ListDevicesRequest) ProtoMessage() {}
 
 func (x *ListDevicesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[30]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1641,7 +2181,7 @@ func (x *ListDevicesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListDevicesRequest.ProtoReflect.Descriptor instead.
 func (*ListDevicesRequest) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{30}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *ListDevicesRequest) GetUserId() []byte {
@@ -1663,7 +2203,7 @@ type Device struct {
 
 func (x *Device) Reset() {
 	*x = Device{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[31]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1675,7 +2215,7 @@ func (x *Device) String() string {
 func (*Device) ProtoMessage() {}
 
 func (x *Device) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[31]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1688,7 +2228,7 @@ func (x *Device) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Device.ProtoReflect.Descriptor instead.
 func (*Device) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{31}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *Device) GetDeviceId() []byte {
@@ -1728,7 +2268,7 @@ type ListDevicesResponse struct {
 
 func (x *ListDevicesResponse) Reset() {
 	*x = ListDevicesResponse{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[32]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1740,7 +2280,7 @@ func (x *ListDevicesResponse) String() string {
 func (*ListDevicesResponse) ProtoMessage() {}
 
 func (x *ListDevicesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[32]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1753,7 +2293,7 @@ func (x *ListDevicesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListDevicesResponse.ProtoReflect.Descriptor instead.
 func (*ListDevicesResponse) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{32}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *ListDevicesResponse) GetDevices() []*Device {
@@ -1773,7 +2313,7 @@ type SetDeviceLimitRequest struct {
 
 func (x *SetDeviceLimitRequest) Reset() {
 	*x = SetDeviceLimitRequest{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[33]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1785,7 +2325,7 @@ func (x *SetDeviceLimitRequest) String() string {
 func (*SetDeviceLimitRequest) ProtoMessage() {}
 
 func (x *SetDeviceLimitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[33]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1798,7 +2338,7 @@ func (x *SetDeviceLimitRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetDeviceLimitRequest.ProtoReflect.Descriptor instead.
 func (*SetDeviceLimitRequest) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{33}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *SetDeviceLimitRequest) GetUserId() []byte {
@@ -1823,7 +2363,7 @@ type SetDeviceLimitResponse struct {
 
 func (x *SetDeviceLimitResponse) Reset() {
 	*x = SetDeviceLimitResponse{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[34]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1835,7 +2375,7 @@ func (x *SetDeviceLimitResponse) String() string {
 func (*SetDeviceLimitResponse) ProtoMessage() {}
 
 func (x *SetDeviceLimitResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[34]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1848,7 +2388,7 @@ func (x *SetDeviceLimitResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetDeviceLimitResponse.ProtoReflect.Descriptor instead.
 func (*SetDeviceLimitResponse) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{34}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{41}
 }
 
 type RotateIntermediateCaRequest struct {
@@ -1859,7 +2399,7 @@ type RotateIntermediateCaRequest struct {
 
 func (x *RotateIntermediateCaRequest) Reset() {
 	*x = RotateIntermediateCaRequest{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[35]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1871,7 +2411,7 @@ func (x *RotateIntermediateCaRequest) String() string {
 func (*RotateIntermediateCaRequest) ProtoMessage() {}
 
 func (x *RotateIntermediateCaRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[35]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1884,7 +2424,7 @@ func (x *RotateIntermediateCaRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateIntermediateCaRequest.ProtoReflect.Descriptor instead.
 func (*RotateIntermediateCaRequest) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{35}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{42}
 }
 
 type RotateIntermediateCaResponse struct {
@@ -1896,7 +2436,7 @@ type RotateIntermediateCaResponse struct {
 
 func (x *RotateIntermediateCaResponse) Reset() {
 	*x = RotateIntermediateCaResponse{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[36]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1908,7 +2448,7 @@ func (x *RotateIntermediateCaResponse) String() string {
 func (*RotateIntermediateCaResponse) ProtoMessage() {}
 
 func (x *RotateIntermediateCaResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[36]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1921,7 +2461,7 @@ func (x *RotateIntermediateCaResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateIntermediateCaResponse.ProtoReflect.Descriptor instead.
 func (*RotateIntermediateCaResponse) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{36}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *RotateIntermediateCaResponse) GetCaPublicKey() []byte {
@@ -1959,13 +2499,15 @@ type LinePolicy struct {
 	QuicMtuUpperBound uint32 `protobuf:"varint,14,opt,name=quic_mtu_upper_bound,json=quicMtuUpperBound,proto3" json:"quic_mtu_upper_bound,omitempty"`
 	// 0 = default.
 	QuicInitialMtu uint32 `protobuf:"varint,15,opt,name=quic_initial_mtu,json=quicInitialMtu,proto3" json:"quic_initial_mtu,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Fixed fec group size: 0 = adaptive (default); 1-16 = fixed; > 16 rejected.
+	FecGroup      uint32 `protobuf:"varint,16,opt,name=fec_group,json=fecGroup,proto3" json:"fec_group,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *LinePolicy) Reset() {
 	*x = LinePolicy{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[37]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1977,7 +2519,7 @@ func (x *LinePolicy) String() string {
 func (*LinePolicy) ProtoMessage() {}
 
 func (x *LinePolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[37]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1990,7 +2532,7 @@ func (x *LinePolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LinePolicy.ProtoReflect.Descriptor instead.
 func (*LinePolicy) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{37}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *LinePolicy) GetOrder() []string {
@@ -2098,6 +2640,13 @@ func (x *LinePolicy) GetQuicInitialMtu() uint32 {
 	return 0
 }
 
+func (x *LinePolicy) GetFecGroup() uint32 {
+	if x != nil {
+		return x.FecGroup
+	}
+	return 0
+}
+
 type Link struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	LinkId string                 `protobuf:"bytes,1,opt,name=link_id,json=linkId,proto3" json:"link_id,omitempty"`
@@ -2130,7 +2679,7 @@ type Link struct {
 
 func (x *Link) Reset() {
 	*x = Link{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[38]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2142,7 +2691,7 @@ func (x *Link) String() string {
 func (*Link) ProtoMessage() {}
 
 func (x *Link) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[38]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2155,7 +2704,7 @@ func (x *Link) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Link.ProtoReflect.Descriptor instead.
 func (*Link) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{38}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *Link) GetLinkId() string {
@@ -2251,7 +2800,7 @@ type AddLinksRequest struct {
 
 func (x *AddLinksRequest) Reset() {
 	*x = AddLinksRequest{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[39]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2263,7 +2812,7 @@ func (x *AddLinksRequest) String() string {
 func (*AddLinksRequest) ProtoMessage() {}
 
 func (x *AddLinksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[39]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2276,7 +2825,7 @@ func (x *AddLinksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddLinksRequest.ProtoReflect.Descriptor instead.
 func (*AddLinksRequest) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{39}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *AddLinksRequest) GetLinks() []*Link {
@@ -2295,7 +2844,7 @@ type AddLinksResponse struct {
 
 func (x *AddLinksResponse) Reset() {
 	*x = AddLinksResponse{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[40]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2307,7 +2856,7 @@ func (x *AddLinksResponse) String() string {
 func (*AddLinksResponse) ProtoMessage() {}
 
 func (x *AddLinksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[40]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2320,7 +2869,7 @@ func (x *AddLinksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddLinksResponse.ProtoReflect.Descriptor instead.
 func (*AddLinksResponse) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{40}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *AddLinksResponse) GetAdded() uint32 {
@@ -2339,7 +2888,7 @@ type RemoveLinksRequest struct {
 
 func (x *RemoveLinksRequest) Reset() {
 	*x = RemoveLinksRequest{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[41]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2351,7 +2900,7 @@ func (x *RemoveLinksRequest) String() string {
 func (*RemoveLinksRequest) ProtoMessage() {}
 
 func (x *RemoveLinksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[41]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2364,7 +2913,7 @@ func (x *RemoveLinksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveLinksRequest.ProtoReflect.Descriptor instead.
 func (*RemoveLinksRequest) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{41}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *RemoveLinksRequest) GetLinkIds() []string {
@@ -2383,7 +2932,7 @@ type RemoveLinksResponse struct {
 
 func (x *RemoveLinksResponse) Reset() {
 	*x = RemoveLinksResponse{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[42]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2395,7 +2944,7 @@ func (x *RemoveLinksResponse) String() string {
 func (*RemoveLinksResponse) ProtoMessage() {}
 
 func (x *RemoveLinksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[42]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2408,7 +2957,7 @@ func (x *RemoveLinksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveLinksResponse.ProtoReflect.Descriptor instead.
 func (*RemoveLinksResponse) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{42}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *RemoveLinksResponse) GetRemoved() uint32 {
@@ -2430,7 +2979,7 @@ type RotateLinkKeyRequest struct {
 
 func (x *RotateLinkKeyRequest) Reset() {
 	*x = RotateLinkKeyRequest{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[43]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2442,7 +2991,7 @@ func (x *RotateLinkKeyRequest) String() string {
 func (*RotateLinkKeyRequest) ProtoMessage() {}
 
 func (x *RotateLinkKeyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[43]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2455,7 +3004,7 @@ func (x *RotateLinkKeyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateLinkKeyRequest.ProtoReflect.Descriptor instead.
 func (*RotateLinkKeyRequest) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{43}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *RotateLinkKeyRequest) GetLinkId() string {
@@ -2487,7 +3036,7 @@ type RotateLinkKeyResponse struct {
 
 func (x *RotateLinkKeyResponse) Reset() {
 	*x = RotateLinkKeyResponse{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[44]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2499,7 +3048,7 @@ func (x *RotateLinkKeyResponse) String() string {
 func (*RotateLinkKeyResponse) ProtoMessage() {}
 
 func (x *RotateLinkKeyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[44]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2512,7 +3061,7 @@ func (x *RotateLinkKeyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateLinkKeyResponse.ProtoReflect.Descriptor instead.
 func (*RotateLinkKeyResponse) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{44}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{51}
 }
 
 // Traffic from user_id leaves through link_id.
@@ -2526,7 +3075,7 @@ type LinkRoute struct {
 
 func (x *LinkRoute) Reset() {
 	*x = LinkRoute{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[45]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2538,7 +3087,7 @@ func (x *LinkRoute) String() string {
 func (*LinkRoute) ProtoMessage() {}
 
 func (x *LinkRoute) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[45]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2551,7 +3100,7 @@ func (x *LinkRoute) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LinkRoute.ProtoReflect.Descriptor instead.
 func (*LinkRoute) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{45}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *LinkRoute) GetUserId() []byte {
@@ -2579,7 +3128,7 @@ type SetLinkRoutesRequest struct {
 
 func (x *SetLinkRoutesRequest) Reset() {
 	*x = SetLinkRoutesRequest{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[46]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2591,7 +3140,7 @@ func (x *SetLinkRoutesRequest) String() string {
 func (*SetLinkRoutesRequest) ProtoMessage() {}
 
 func (x *SetLinkRoutesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[46]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2604,7 +3153,7 @@ func (x *SetLinkRoutesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetLinkRoutesRequest.ProtoReflect.Descriptor instead.
 func (*SetLinkRoutesRequest) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{46}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *SetLinkRoutesRequest) GetRoutes() []*LinkRoute {
@@ -2622,7 +3171,7 @@ type SetLinkRoutesResponse struct {
 
 func (x *SetLinkRoutesResponse) Reset() {
 	*x = SetLinkRoutesResponse{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[47]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2634,7 +3183,7 @@ func (x *SetLinkRoutesResponse) String() string {
 func (*SetLinkRoutesResponse) ProtoMessage() {}
 
 func (x *SetLinkRoutesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[47]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2647,7 +3196,7 @@ func (x *SetLinkRoutesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetLinkRoutesResponse.ProtoReflect.Descriptor instead.
 func (*SetLinkRoutesResponse) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{47}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{54}
 }
 
 type LinkStatsRequest struct {
@@ -2658,7 +3207,7 @@ type LinkStatsRequest struct {
 
 func (x *LinkStatsRequest) Reset() {
 	*x = LinkStatsRequest{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[48]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2670,7 +3219,7 @@ func (x *LinkStatsRequest) String() string {
 func (*LinkStatsRequest) ProtoMessage() {}
 
 func (x *LinkStatsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[48]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2683,7 +3232,7 @@ func (x *LinkStatsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LinkStatsRequest.ProtoReflect.Descriptor instead.
 func (*LinkStatsRequest) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{48}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{55}
 }
 
 type CarrierProbe struct {
@@ -2697,7 +3246,7 @@ type CarrierProbe struct {
 
 func (x *CarrierProbe) Reset() {
 	*x = CarrierProbe{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[49]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2709,7 +3258,7 @@ func (x *CarrierProbe) String() string {
 func (*CarrierProbe) ProtoMessage() {}
 
 func (x *CarrierProbe) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[49]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2722,7 +3271,7 @@ func (x *CarrierProbe) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CarrierProbe.ProtoReflect.Descriptor instead.
 func (*CarrierProbe) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{49}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *CarrierProbe) GetCarrier() string {
@@ -2785,7 +3334,7 @@ type LinkStat struct {
 
 func (x *LinkStat) Reset() {
 	*x = LinkStat{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[50]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2797,7 +3346,7 @@ func (x *LinkStat) String() string {
 func (*LinkStat) ProtoMessage() {}
 
 func (x *LinkStat) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[50]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2810,7 +3359,7 @@ func (x *LinkStat) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LinkStat.ProtoReflect.Descriptor instead.
 func (*LinkStat) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{50}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *LinkStat) GetLinkId() string {
@@ -2976,7 +3525,7 @@ type LinkStatsResponse struct {
 
 func (x *LinkStatsResponse) Reset() {
 	*x = LinkStatsResponse{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[51]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2988,7 +3537,7 @@ func (x *LinkStatsResponse) String() string {
 func (*LinkStatsResponse) ProtoMessage() {}
 
 func (x *LinkStatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[51]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3001,7 +3550,7 @@ func (x *LinkStatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LinkStatsResponse.ProtoReflect.Descriptor instead.
 func (*LinkStatsResponse) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{51}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *LinkStatsResponse) GetLinks() []*LinkStat {
@@ -3036,7 +3585,7 @@ type ReverseDial struct {
 
 func (x *ReverseDial) Reset() {
 	*x = ReverseDial{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[52]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3048,7 +3597,7 @@ func (x *ReverseDial) String() string {
 func (*ReverseDial) ProtoMessage() {}
 
 func (x *ReverseDial) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[52]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3061,7 +3610,7 @@ func (x *ReverseDial) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReverseDial.ProtoReflect.Descriptor instead.
 func (*ReverseDial) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{52}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *ReverseDial) GetDialId() string {
@@ -3131,7 +3680,7 @@ type SetReverseDialsRequest struct {
 
 func (x *SetReverseDialsRequest) Reset() {
 	*x = SetReverseDialsRequest{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[53]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3143,7 +3692,7 @@ func (x *SetReverseDialsRequest) String() string {
 func (*SetReverseDialsRequest) ProtoMessage() {}
 
 func (x *SetReverseDialsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[53]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3156,7 +3705,7 @@ func (x *SetReverseDialsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetReverseDialsRequest.ProtoReflect.Descriptor instead.
 func (*SetReverseDialsRequest) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{53}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *SetReverseDialsRequest) GetDials() []*ReverseDial {
@@ -3175,7 +3724,7 @@ type SetReverseDialsResponse struct {
 
 func (x *SetReverseDialsResponse) Reset() {
 	*x = SetReverseDialsResponse{}
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[54]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3187,7 +3736,7 @@ func (x *SetReverseDialsResponse) String() string {
 func (*SetReverseDialsResponse) ProtoMessage() {}
 
 func (x *SetReverseDialsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[54]
+	mi := &file_anx_mgmt_v1_mgmt_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3200,7 +3749,7 @@ func (x *SetReverseDialsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetReverseDialsResponse.ProtoReflect.Descriptor instead.
 func (*SetReverseDialsResponse) Descriptor() ([]byte, []int) {
-	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{54}
+	return file_anx_mgmt_v1_mgmt_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *SetReverseDialsResponse) GetDials() uint32 {
@@ -3214,13 +3763,14 @@ var File_anx_mgmt_v1_mgmt_proto protoreflect.FileDescriptor
 
 const file_anx_mgmt_v1_mgmt_proto_rawDesc = "" +
 	"\n" +
-	"\x16anx/mgmt/v1/mgmt.proto\x12\vanx.mgmt.v1\"\x8d\x01\n" +
+	"\x16anx/mgmt/v1/mgmt.proto\x12\vanx.mgmt.v1\"\xb6\x01\n" +
 	"\x04User\x12\x19\n" +
 	"\buser_key\x18\x01 \x01(\fR\auserKey\x12\x1f\n" +
 	"\vexternal_id\x18\x02 \x01(\tR\n" +
 	"externalId\x12&\n" +
 	"\x0fspeed_limit_bps\x18\x03 \x01(\x04R\rspeedLimitBps\x12!\n" +
-	"\fdevice_limit\x18\x04 \x01(\rR\vdeviceLimit\":\n" +
+	"\fdevice_limit\x18\x04 \x01(\rR\vdeviceLimit\x12'\n" +
+	"\x0fprivate_targets\x18\x05 \x03(\tR\x0eprivateTargets\":\n" +
 	"\x0fAddUsersRequest\x12'\n" +
 	"\x05users\x18\x01 \x03(\v2\x11.anx.mgmt.v1.UserR\x05users\"-\n" +
 	"\x10AddUsersResponse\x12\x19\n" +
@@ -3245,10 +3795,11 @@ const file_anx_mgmt_v1_mgmt_proto_rawDesc = "" +
 	"\n" +
 	"source_ips\x18\x03 \x03(\tR\tsourceIps\"D\n" +
 	"\x11GetOnlineResponse\x12/\n" +
-	"\x06online\x18\x01 \x03(\v2\x17.anx.mgmt.v1.UserOnlineR\x06online\"F\n" +
+	"\x06online\x18\x01 \x03(\v2\x17.anx.mgmt.v1.UserOnlineR\x06online\"i\n" +
 	"\rRealityJacket\x12\x12\n" +
 	"\x04dest\x18\x01 \x01(\tR\x04dest\x12!\n" +
-	"\fserver_names\x18\x02 \x03(\tR\vserverNames\"\xc2\x01\n" +
+	"\fserver_names\x18\x02 \x03(\tR\vserverNames\x12!\n" +
+	"\fbackup_dests\x18\x03 \x03(\tR\vbackupDests\"\xc2\x01\n" +
 	"\bH2Jacket\x12\x1b\n" +
 	"\tcert_path\x18\x01 \x01(\tR\bcertPath\x12\x19\n" +
 	"\bkey_path\x18\x02 \x01(\tR\akeyPath\x12\x12\n" +
@@ -3282,14 +3833,56 @@ const file_anx_mgmt_v1_mgmt_proto_rawDesc = "" +
 	"\x0eforward_errors\x18\x03 \x01(\x04R\rforwardErrors\x12#\n" +
 	"\rfrom_upstream\x18\x04 \x01(\x04R\ffromUpstream\x12\x1b\n" +
 	"\tto_client\x18\x05 \x01(\x04R\btoClient\x12(\n" +
-	"\x10to_client_errors\x18\x06 \x01(\x04R\x0etoClientErrors\"\x8f\x02\n" +
+	"\x10to_client_errors\x18\x06 \x01(\x04R\x0etoClientErrors\"\xe4\b\n" +
 	"\rStatsResponse\x12-\n" +
 	"\x12handshake_failures\x18\x01 \x01(\x04R\x11handshakeFailures\x12\x1c\n" +
 	"\tfallbacks\x18\x02 \x01(\x04R\tfallbacks\x12%\n" +
 	"\x0ereplay_rejects\x18\x03 \x01(\x04R\rreplayRejects\x12)\n" +
 	"\x10probe_signatures\x18\x04 \x01(\x04R\x0fprobeSignatures\x121\n" +
 	"\aregions\x18\x05 \x03(\v2\x17.anx.mgmt.v1.RegionStatR\aregions\x12,\n" +
-	"\x03udp\x18\x06 \x01(\v2\x1a.anx.mgmt.v1.UdpRelayStatsR\x03udp\"<\n" +
+	"\x03udp\x18\x06 \x01(\v2\x1a.anx.mgmt.v1.UdpRelayStatsR\x03udp\x12#\n" +
+	"\rhello_replays\x18\a \x01(\x04R\fhelloReplays\x12\x1f\n" +
+	"\vhello_stale\x18\b \x01(\x04R\n" +
+	"helloStale\x12-\n" +
+	"\x12handshake_timeouts\x18\t \x01(\x04R\x11handshakeTimeouts\x12)\n" +
+	"\x10handshake_alerts\x18\n" +
+	" \x01(\x04R\x0fhandshakeAlerts\x12#\n" +
+	"\rdest_mirrored\x18\v \x01(\x04R\fdestMirrored\x12'\n" +
+	"\x0fdest_unsuitable\x18\f \x01(\x04R\x0edestUnsuitable\x12)\n" +
+	"\x10flight_unaligned\x18\r \x01(\x04R\x0fflightUnaligned\x122\n" +
+	"\x15dest_connect_failures\x18\x0e \x01(\x04R\x13destConnectFailures\x12\x1f\n" +
+	"\vmirror_lost\x18\x0f \x01(\x04R\n" +
+	"mirrorLost\x12#\n" +
+	"\rdest_switches\x18\x10 \x01(\x04R\fdestSwitches\x12\x1f\n" +
+	"\vdest_active\x18\x11 \x01(\tR\n" +
+	"destActive\x121\n" +
+	"\x15dest_hello_wait_count\x18\x12 \x01(\x04R\x12destHelloWaitCount\x122\n" +
+	"\x16dest_hello_wait_p50_ms\x18\x13 \x01(\x04R\x12destHelloWaitP50Ms\x122\n" +
+	"\x16dest_hello_wait_p90_ms\x18\x14 \x01(\x04R\x12destHelloWaitP90Ms\x122\n" +
+	"\x16dest_hello_wait_p99_ms\x18\x15 \x01(\x04R\x12destHelloWaitP99Ms\x12\x1b\n" +
+	"\tauth_gen1\x18( \x01(\x04R\bauthGen1\x12\"\n" +
+	"\rauth_prev_key\x18) \x01(\x04R\vauthPrevKey\x12\x18\n" +
+	"\aresumed\x182 \x01(\x04R\aresumed\x12'\n" +
+	"\x0fresume_declined\x183 \x01(\x04R\x0eresumeDeclined\x12%\n" +
+	"\x0eresume_replays\x184 \x01(\x04R\rresumeReplays\x12%\n" +
+	"\x0etickets_cached\x185 \x01(\x04R\rticketsCached\"\x93\x01\n" +
+	"\x0eServerKeyState\x12\x1d\n" +
+	"\n" +
+	"public_key\x18\x01 \x01(\tR\tpublicKey\x12.\n" +
+	"\x13previous_public_key\x18\x02 \x01(\tR\x11previousPublicKey\x122\n" +
+	"\x15previous_expires_unix\x18\x03 \x01(\x04R\x13previousExpiresUnix\"\x16\n" +
+	"\x14GetServerKeysRequest\"H\n" +
+	"\x15GetServerKeysResponse\x12/\n" +
+	"\x04keys\x18\x01 \x01(\v2\x1b.anx.mgmt.v1.ServerKeyStateR\x04keys\"7\n" +
+	"\x16RotateServerKeyRequest\x12\x1d\n" +
+	"\n" +
+	"grace_secs\x18\x01 \x01(\rR\tgraceSecs\"J\n" +
+	"\x17RotateServerKeyResponse\x12/\n" +
+	"\x04keys\x18\x01 \x01(\v2\x1b.anx.mgmt.v1.ServerKeyStateR\x04keys\"\x19\n" +
+	"\x17ReloadServerKeysRequest\"e\n" +
+	"\x18ReloadServerKeysResponse\x12/\n" +
+	"\x04keys\x18\x01 \x01(\v2\x1b.anx.mgmt.v1.ServerKeyStateR\x04keys\x12\x18\n" +
+	"\achanged\x18\x02 \x01(\bR\achanged\"<\n" +
 	"\bListener\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x16\n" +
 	"\x06jacket\x18\x02 \x01(\tR\x06jacket\"M\n" +
@@ -3325,7 +3918,7 @@ const file_anx_mgmt_v1_mgmt_proto_rawDesc = "" +
 	"\x16SetDeviceLimitResponse\"\x1d\n" +
 	"\x1bRotateIntermediateCaRequest\"B\n" +
 	"\x1cRotateIntermediateCaResponse\x12\"\n" +
-	"\rca_public_key\x18\x01 \x01(\fR\vcaPublicKey\"\xb7\x04\n" +
+	"\rca_public_key\x18\x01 \x01(\fR\vcaPublicKey\"\xd4\x04\n" +
 	"\n" +
 	"LinePolicy\x12\x14\n" +
 	"\x05order\x18\x01 \x03(\tR\x05order\x12(\n" +
@@ -3343,7 +3936,8 @@ const file_anx_mgmt_v1_mgmt_proto_rawDesc = "" +
 	"\vport_hop_ms\x18\f \x01(\rR\tportHopMs\x12,\n" +
 	"\x12quic_ack_frequency\x18\r \x01(\bR\x10quicAckFrequency\x12/\n" +
 	"\x14quic_mtu_upper_bound\x18\x0e \x01(\rR\x11quicMtuUpperBound\x12(\n" +
-	"\x10quic_initial_mtu\x18\x0f \x01(\rR\x0equicInitialMtu\"\x80\x03\n" +
+	"\x10quic_initial_mtu\x18\x0f \x01(\rR\x0equicInitialMtu\x12\x1b\n" +
+	"\tfec_group\x18\x10 \x01(\rR\bfecGroup\"\x80\x03\n" +
 	"\x04Link\x12\x17\n" +
 	"\alink_id\x18\x01 \x01(\tR\x06linkId\x12\x19\n" +
 	"\blink_key\x18\x02 \x01(\fR\alinkKey\x12#\n" +
@@ -3422,7 +4016,7 @@ const file_anx_mgmt_v1_mgmt_proto_rawDesc = "" +
 	"\x16SetReverseDialsRequest\x12.\n" +
 	"\x05dials\x18\x01 \x03(\v2\x18.anx.mgmt.v1.ReverseDialR\x05dials\"/\n" +
 	"\x17SetReverseDialsResponse\x12\x14\n" +
-	"\x05dials\x18\x01 \x01(\rR\x05dials2\x9e\r\n" +
+	"\x05dials\x18\x01 \x01(\rR\x05dials2\xb5\x0f\n" +
 	"\n" +
 	"Management\x12G\n" +
 	"\bAddUsers\x12\x1c.anx.mgmt.v1.AddUsersRequest\x1a\x1d.anx.mgmt.v1.AddUsersResponse\x12P\n" +
@@ -3445,7 +4039,10 @@ const file_anx_mgmt_v1_mgmt_proto_rawDesc = "" +
 	"\rRotateLinkKey\x12!.anx.mgmt.v1.RotateLinkKeyRequest\x1a\".anx.mgmt.v1.RotateLinkKeyResponse\x12J\n" +
 	"\tLinkStats\x12\x1d.anx.mgmt.v1.LinkStatsRequest\x1a\x1e.anx.mgmt.v1.LinkStatsResponse\x12V\n" +
 	"\rSetLinkRoutes\x12!.anx.mgmt.v1.SetLinkRoutesRequest\x1a\".anx.mgmt.v1.SetLinkRoutesResponse\x12\\\n" +
-	"\x0fSetReverseDials\x12#.anx.mgmt.v1.SetReverseDialsRequest\x1a$.anx.mgmt.v1.SetReverseDialsResponseb\x06proto3"
+	"\x0fSetReverseDials\x12#.anx.mgmt.v1.SetReverseDialsRequest\x1a$.anx.mgmt.v1.SetReverseDialsResponse\x12V\n" +
+	"\rGetServerKeys\x12!.anx.mgmt.v1.GetServerKeysRequest\x1a\".anx.mgmt.v1.GetServerKeysResponse\x12\\\n" +
+	"\x0fRotateServerKey\x12#.anx.mgmt.v1.RotateServerKeyRequest\x1a$.anx.mgmt.v1.RotateServerKeyResponse\x12_\n" +
+	"\x10ReloadServerKeys\x12$.anx.mgmt.v1.ReloadServerKeysRequest\x1a%.anx.mgmt.v1.ReloadServerKeysResponseb\x06proto3"
 
 var (
 	file_anx_mgmt_v1_mgmt_proto_rawDescOnce sync.Once
@@ -3459,7 +4056,7 @@ func file_anx_mgmt_v1_mgmt_proto_rawDescGZIP() []byte {
 	return file_anx_mgmt_v1_mgmt_proto_rawDescData
 }
 
-var file_anx_mgmt_v1_mgmt_proto_msgTypes = make([]protoimpl.MessageInfo, 55)
+var file_anx_mgmt_v1_mgmt_proto_msgTypes = make([]protoimpl.MessageInfo, 62)
 var file_anx_mgmt_v1_mgmt_proto_goTypes = []any{
 	(*User)(nil),                         // 0: anx.mgmt.v1.User
 	(*AddUsersRequest)(nil),              // 1: anx.mgmt.v1.AddUsersRequest
@@ -3482,40 +4079,47 @@ var file_anx_mgmt_v1_mgmt_proto_goTypes = []any{
 	(*RegionStat)(nil),                   // 18: anx.mgmt.v1.RegionStat
 	(*UdpRelayStats)(nil),                // 19: anx.mgmt.v1.UdpRelayStats
 	(*StatsResponse)(nil),                // 20: anx.mgmt.v1.StatsResponse
-	(*Listener)(nil),                     // 21: anx.mgmt.v1.Listener
-	(*RotateListenersRequest)(nil),       // 22: anx.mgmt.v1.RotateListenersRequest
-	(*RotateListenersResponse)(nil),      // 23: anx.mgmt.v1.RotateListenersResponse
-	(*SetIngressPoolRequest)(nil),        // 24: anx.mgmt.v1.SetIngressPoolRequest
-	(*SetIngressPoolResponse)(nil),       // 25: anx.mgmt.v1.SetIngressPoolResponse
-	(*IssueDeviceRequest)(nil),           // 26: anx.mgmt.v1.IssueDeviceRequest
-	(*IssueDeviceResponse)(nil),          // 27: anx.mgmt.v1.IssueDeviceResponse
-	(*RevokeDeviceRequest)(nil),          // 28: anx.mgmt.v1.RevokeDeviceRequest
-	(*RevokeDeviceResponse)(nil),         // 29: anx.mgmt.v1.RevokeDeviceResponse
-	(*ListDevicesRequest)(nil),           // 30: anx.mgmt.v1.ListDevicesRequest
-	(*Device)(nil),                       // 31: anx.mgmt.v1.Device
-	(*ListDevicesResponse)(nil),          // 32: anx.mgmt.v1.ListDevicesResponse
-	(*SetDeviceLimitRequest)(nil),        // 33: anx.mgmt.v1.SetDeviceLimitRequest
-	(*SetDeviceLimitResponse)(nil),       // 34: anx.mgmt.v1.SetDeviceLimitResponse
-	(*RotateIntermediateCaRequest)(nil),  // 35: anx.mgmt.v1.RotateIntermediateCaRequest
-	(*RotateIntermediateCaResponse)(nil), // 36: anx.mgmt.v1.RotateIntermediateCaResponse
-	(*LinePolicy)(nil),                   // 37: anx.mgmt.v1.LinePolicy
-	(*Link)(nil),                         // 38: anx.mgmt.v1.Link
-	(*AddLinksRequest)(nil),              // 39: anx.mgmt.v1.AddLinksRequest
-	(*AddLinksResponse)(nil),             // 40: anx.mgmt.v1.AddLinksResponse
-	(*RemoveLinksRequest)(nil),           // 41: anx.mgmt.v1.RemoveLinksRequest
-	(*RemoveLinksResponse)(nil),          // 42: anx.mgmt.v1.RemoveLinksResponse
-	(*RotateLinkKeyRequest)(nil),         // 43: anx.mgmt.v1.RotateLinkKeyRequest
-	(*RotateLinkKeyResponse)(nil),        // 44: anx.mgmt.v1.RotateLinkKeyResponse
-	(*LinkRoute)(nil),                    // 45: anx.mgmt.v1.LinkRoute
-	(*SetLinkRoutesRequest)(nil),         // 46: anx.mgmt.v1.SetLinkRoutesRequest
-	(*SetLinkRoutesResponse)(nil),        // 47: anx.mgmt.v1.SetLinkRoutesResponse
-	(*LinkStatsRequest)(nil),             // 48: anx.mgmt.v1.LinkStatsRequest
-	(*CarrierProbe)(nil),                 // 49: anx.mgmt.v1.CarrierProbe
-	(*LinkStat)(nil),                     // 50: anx.mgmt.v1.LinkStat
-	(*LinkStatsResponse)(nil),            // 51: anx.mgmt.v1.LinkStatsResponse
-	(*ReverseDial)(nil),                  // 52: anx.mgmt.v1.ReverseDial
-	(*SetReverseDialsRequest)(nil),       // 53: anx.mgmt.v1.SetReverseDialsRequest
-	(*SetReverseDialsResponse)(nil),      // 54: anx.mgmt.v1.SetReverseDialsResponse
+	(*ServerKeyState)(nil),               // 21: anx.mgmt.v1.ServerKeyState
+	(*GetServerKeysRequest)(nil),         // 22: anx.mgmt.v1.GetServerKeysRequest
+	(*GetServerKeysResponse)(nil),        // 23: anx.mgmt.v1.GetServerKeysResponse
+	(*RotateServerKeyRequest)(nil),       // 24: anx.mgmt.v1.RotateServerKeyRequest
+	(*RotateServerKeyResponse)(nil),      // 25: anx.mgmt.v1.RotateServerKeyResponse
+	(*ReloadServerKeysRequest)(nil),      // 26: anx.mgmt.v1.ReloadServerKeysRequest
+	(*ReloadServerKeysResponse)(nil),     // 27: anx.mgmt.v1.ReloadServerKeysResponse
+	(*Listener)(nil),                     // 28: anx.mgmt.v1.Listener
+	(*RotateListenersRequest)(nil),       // 29: anx.mgmt.v1.RotateListenersRequest
+	(*RotateListenersResponse)(nil),      // 30: anx.mgmt.v1.RotateListenersResponse
+	(*SetIngressPoolRequest)(nil),        // 31: anx.mgmt.v1.SetIngressPoolRequest
+	(*SetIngressPoolResponse)(nil),       // 32: anx.mgmt.v1.SetIngressPoolResponse
+	(*IssueDeviceRequest)(nil),           // 33: anx.mgmt.v1.IssueDeviceRequest
+	(*IssueDeviceResponse)(nil),          // 34: anx.mgmt.v1.IssueDeviceResponse
+	(*RevokeDeviceRequest)(nil),          // 35: anx.mgmt.v1.RevokeDeviceRequest
+	(*RevokeDeviceResponse)(nil),         // 36: anx.mgmt.v1.RevokeDeviceResponse
+	(*ListDevicesRequest)(nil),           // 37: anx.mgmt.v1.ListDevicesRequest
+	(*Device)(nil),                       // 38: anx.mgmt.v1.Device
+	(*ListDevicesResponse)(nil),          // 39: anx.mgmt.v1.ListDevicesResponse
+	(*SetDeviceLimitRequest)(nil),        // 40: anx.mgmt.v1.SetDeviceLimitRequest
+	(*SetDeviceLimitResponse)(nil),       // 41: anx.mgmt.v1.SetDeviceLimitResponse
+	(*RotateIntermediateCaRequest)(nil),  // 42: anx.mgmt.v1.RotateIntermediateCaRequest
+	(*RotateIntermediateCaResponse)(nil), // 43: anx.mgmt.v1.RotateIntermediateCaResponse
+	(*LinePolicy)(nil),                   // 44: anx.mgmt.v1.LinePolicy
+	(*Link)(nil),                         // 45: anx.mgmt.v1.Link
+	(*AddLinksRequest)(nil),              // 46: anx.mgmt.v1.AddLinksRequest
+	(*AddLinksResponse)(nil),             // 47: anx.mgmt.v1.AddLinksResponse
+	(*RemoveLinksRequest)(nil),           // 48: anx.mgmt.v1.RemoveLinksRequest
+	(*RemoveLinksResponse)(nil),          // 49: anx.mgmt.v1.RemoveLinksResponse
+	(*RotateLinkKeyRequest)(nil),         // 50: anx.mgmt.v1.RotateLinkKeyRequest
+	(*RotateLinkKeyResponse)(nil),        // 51: anx.mgmt.v1.RotateLinkKeyResponse
+	(*LinkRoute)(nil),                    // 52: anx.mgmt.v1.LinkRoute
+	(*SetLinkRoutesRequest)(nil),         // 53: anx.mgmt.v1.SetLinkRoutesRequest
+	(*SetLinkRoutesResponse)(nil),        // 54: anx.mgmt.v1.SetLinkRoutesResponse
+	(*LinkStatsRequest)(nil),             // 55: anx.mgmt.v1.LinkStatsRequest
+	(*CarrierProbe)(nil),                 // 56: anx.mgmt.v1.CarrierProbe
+	(*LinkStat)(nil),                     // 57: anx.mgmt.v1.LinkStat
+	(*LinkStatsResponse)(nil),            // 58: anx.mgmt.v1.LinkStatsResponse
+	(*ReverseDial)(nil),                  // 59: anx.mgmt.v1.ReverseDial
+	(*SetReverseDialsRequest)(nil),       // 60: anx.mgmt.v1.SetReverseDialsRequest
+	(*SetReverseDialsResponse)(nil),      // 61: anx.mgmt.v1.SetReverseDialsResponse
 }
 var file_anx_mgmt_v1_mgmt_proto_depIdxs = []int32{
 	0,  // 0: anx.mgmt.v1.AddUsersRequest.users:type_name -> anx.mgmt.v1.User
@@ -3525,60 +4129,69 @@ var file_anx_mgmt_v1_mgmt_proto_depIdxs = []int32{
 	12, // 4: anx.mgmt.v1.SetJacketRequest.h2:type_name -> anx.mgmt.v1.H2Jacket
 	18, // 5: anx.mgmt.v1.StatsResponse.regions:type_name -> anx.mgmt.v1.RegionStat
 	19, // 6: anx.mgmt.v1.StatsResponse.udp:type_name -> anx.mgmt.v1.UdpRelayStats
-	21, // 7: anx.mgmt.v1.RotateListenersRequest.listeners:type_name -> anx.mgmt.v1.Listener
-	21, // 8: anx.mgmt.v1.RotateListenersResponse.active:type_name -> anx.mgmt.v1.Listener
-	31, // 9: anx.mgmt.v1.ListDevicesResponse.devices:type_name -> anx.mgmt.v1.Device
-	37, // 10: anx.mgmt.v1.Link.policy:type_name -> anx.mgmt.v1.LinePolicy
-	38, // 11: anx.mgmt.v1.AddLinksRequest.links:type_name -> anx.mgmt.v1.Link
-	45, // 12: anx.mgmt.v1.SetLinkRoutesRequest.routes:type_name -> anx.mgmt.v1.LinkRoute
-	49, // 13: anx.mgmt.v1.LinkStat.probes:type_name -> anx.mgmt.v1.CarrierProbe
-	50, // 14: anx.mgmt.v1.LinkStatsResponse.links:type_name -> anx.mgmt.v1.LinkStat
-	52, // 15: anx.mgmt.v1.SetReverseDialsRequest.dials:type_name -> anx.mgmt.v1.ReverseDial
-	1,  // 16: anx.mgmt.v1.Management.AddUsers:input_type -> anx.mgmt.v1.AddUsersRequest
-	3,  // 17: anx.mgmt.v1.Management.RemoveUsers:input_type -> anx.mgmt.v1.RemoveUsersRequest
-	5,  // 18: anx.mgmt.v1.Management.GetTraffic:input_type -> anx.mgmt.v1.GetTrafficRequest
-	8,  // 19: anx.mgmt.v1.Management.GetOnline:input_type -> anx.mgmt.v1.GetOnlineRequest
-	13, // 20: anx.mgmt.v1.Management.SetJacket:input_type -> anx.mgmt.v1.SetJacketRequest
-	15, // 21: anx.mgmt.v1.Management.PushShapeProfile:input_type -> anx.mgmt.v1.PushShapeProfileRequest
-	17, // 22: anx.mgmt.v1.Management.Stats:input_type -> anx.mgmt.v1.StatsRequest
-	22, // 23: anx.mgmt.v1.Management.RotateListeners:input_type -> anx.mgmt.v1.RotateListenersRequest
-	24, // 24: anx.mgmt.v1.Management.SetIngressPool:input_type -> anx.mgmt.v1.SetIngressPoolRequest
-	26, // 25: anx.mgmt.v1.Management.IssueDevice:input_type -> anx.mgmt.v1.IssueDeviceRequest
-	28, // 26: anx.mgmt.v1.Management.RevokeDevice:input_type -> anx.mgmt.v1.RevokeDeviceRequest
-	30, // 27: anx.mgmt.v1.Management.ListDevices:input_type -> anx.mgmt.v1.ListDevicesRequest
-	33, // 28: anx.mgmt.v1.Management.SetDeviceLimit:input_type -> anx.mgmt.v1.SetDeviceLimitRequest
-	35, // 29: anx.mgmt.v1.Management.RotateIntermediateCa:input_type -> anx.mgmt.v1.RotateIntermediateCaRequest
-	39, // 30: anx.mgmt.v1.Management.AddLinks:input_type -> anx.mgmt.v1.AddLinksRequest
-	41, // 31: anx.mgmt.v1.Management.RemoveLinks:input_type -> anx.mgmt.v1.RemoveLinksRequest
-	43, // 32: anx.mgmt.v1.Management.RotateLinkKey:input_type -> anx.mgmt.v1.RotateLinkKeyRequest
-	48, // 33: anx.mgmt.v1.Management.LinkStats:input_type -> anx.mgmt.v1.LinkStatsRequest
-	46, // 34: anx.mgmt.v1.Management.SetLinkRoutes:input_type -> anx.mgmt.v1.SetLinkRoutesRequest
-	53, // 35: anx.mgmt.v1.Management.SetReverseDials:input_type -> anx.mgmt.v1.SetReverseDialsRequest
-	2,  // 36: anx.mgmt.v1.Management.AddUsers:output_type -> anx.mgmt.v1.AddUsersResponse
-	4,  // 37: anx.mgmt.v1.Management.RemoveUsers:output_type -> anx.mgmt.v1.RemoveUsersResponse
-	7,  // 38: anx.mgmt.v1.Management.GetTraffic:output_type -> anx.mgmt.v1.GetTrafficResponse
-	10, // 39: anx.mgmt.v1.Management.GetOnline:output_type -> anx.mgmt.v1.GetOnlineResponse
-	14, // 40: anx.mgmt.v1.Management.SetJacket:output_type -> anx.mgmt.v1.SetJacketResponse
-	16, // 41: anx.mgmt.v1.Management.PushShapeProfile:output_type -> anx.mgmt.v1.PushShapeProfileResponse
-	20, // 42: anx.mgmt.v1.Management.Stats:output_type -> anx.mgmt.v1.StatsResponse
-	23, // 43: anx.mgmt.v1.Management.RotateListeners:output_type -> anx.mgmt.v1.RotateListenersResponse
-	25, // 44: anx.mgmt.v1.Management.SetIngressPool:output_type -> anx.mgmt.v1.SetIngressPoolResponse
-	27, // 45: anx.mgmt.v1.Management.IssueDevice:output_type -> anx.mgmt.v1.IssueDeviceResponse
-	29, // 46: anx.mgmt.v1.Management.RevokeDevice:output_type -> anx.mgmt.v1.RevokeDeviceResponse
-	32, // 47: anx.mgmt.v1.Management.ListDevices:output_type -> anx.mgmt.v1.ListDevicesResponse
-	34, // 48: anx.mgmt.v1.Management.SetDeviceLimit:output_type -> anx.mgmt.v1.SetDeviceLimitResponse
-	36, // 49: anx.mgmt.v1.Management.RotateIntermediateCa:output_type -> anx.mgmt.v1.RotateIntermediateCaResponse
-	40, // 50: anx.mgmt.v1.Management.AddLinks:output_type -> anx.mgmt.v1.AddLinksResponse
-	42, // 51: anx.mgmt.v1.Management.RemoveLinks:output_type -> anx.mgmt.v1.RemoveLinksResponse
-	44, // 52: anx.mgmt.v1.Management.RotateLinkKey:output_type -> anx.mgmt.v1.RotateLinkKeyResponse
-	51, // 53: anx.mgmt.v1.Management.LinkStats:output_type -> anx.mgmt.v1.LinkStatsResponse
-	47, // 54: anx.mgmt.v1.Management.SetLinkRoutes:output_type -> anx.mgmt.v1.SetLinkRoutesResponse
-	54, // 55: anx.mgmt.v1.Management.SetReverseDials:output_type -> anx.mgmt.v1.SetReverseDialsResponse
-	36, // [36:56] is the sub-list for method output_type
-	16, // [16:36] is the sub-list for method input_type
-	16, // [16:16] is the sub-list for extension type_name
-	16, // [16:16] is the sub-list for extension extendee
-	0,  // [0:16] is the sub-list for field type_name
+	21, // 7: anx.mgmt.v1.GetServerKeysResponse.keys:type_name -> anx.mgmt.v1.ServerKeyState
+	21, // 8: anx.mgmt.v1.RotateServerKeyResponse.keys:type_name -> anx.mgmt.v1.ServerKeyState
+	21, // 9: anx.mgmt.v1.ReloadServerKeysResponse.keys:type_name -> anx.mgmt.v1.ServerKeyState
+	28, // 10: anx.mgmt.v1.RotateListenersRequest.listeners:type_name -> anx.mgmt.v1.Listener
+	28, // 11: anx.mgmt.v1.RotateListenersResponse.active:type_name -> anx.mgmt.v1.Listener
+	38, // 12: anx.mgmt.v1.ListDevicesResponse.devices:type_name -> anx.mgmt.v1.Device
+	44, // 13: anx.mgmt.v1.Link.policy:type_name -> anx.mgmt.v1.LinePolicy
+	45, // 14: anx.mgmt.v1.AddLinksRequest.links:type_name -> anx.mgmt.v1.Link
+	52, // 15: anx.mgmt.v1.SetLinkRoutesRequest.routes:type_name -> anx.mgmt.v1.LinkRoute
+	56, // 16: anx.mgmt.v1.LinkStat.probes:type_name -> anx.mgmt.v1.CarrierProbe
+	57, // 17: anx.mgmt.v1.LinkStatsResponse.links:type_name -> anx.mgmt.v1.LinkStat
+	59, // 18: anx.mgmt.v1.SetReverseDialsRequest.dials:type_name -> anx.mgmt.v1.ReverseDial
+	1,  // 19: anx.mgmt.v1.Management.AddUsers:input_type -> anx.mgmt.v1.AddUsersRequest
+	3,  // 20: anx.mgmt.v1.Management.RemoveUsers:input_type -> anx.mgmt.v1.RemoveUsersRequest
+	5,  // 21: anx.mgmt.v1.Management.GetTraffic:input_type -> anx.mgmt.v1.GetTrafficRequest
+	8,  // 22: anx.mgmt.v1.Management.GetOnline:input_type -> anx.mgmt.v1.GetOnlineRequest
+	13, // 23: anx.mgmt.v1.Management.SetJacket:input_type -> anx.mgmt.v1.SetJacketRequest
+	15, // 24: anx.mgmt.v1.Management.PushShapeProfile:input_type -> anx.mgmt.v1.PushShapeProfileRequest
+	17, // 25: anx.mgmt.v1.Management.Stats:input_type -> anx.mgmt.v1.StatsRequest
+	29, // 26: anx.mgmt.v1.Management.RotateListeners:input_type -> anx.mgmt.v1.RotateListenersRequest
+	31, // 27: anx.mgmt.v1.Management.SetIngressPool:input_type -> anx.mgmt.v1.SetIngressPoolRequest
+	33, // 28: anx.mgmt.v1.Management.IssueDevice:input_type -> anx.mgmt.v1.IssueDeviceRequest
+	35, // 29: anx.mgmt.v1.Management.RevokeDevice:input_type -> anx.mgmt.v1.RevokeDeviceRequest
+	37, // 30: anx.mgmt.v1.Management.ListDevices:input_type -> anx.mgmt.v1.ListDevicesRequest
+	40, // 31: anx.mgmt.v1.Management.SetDeviceLimit:input_type -> anx.mgmt.v1.SetDeviceLimitRequest
+	42, // 32: anx.mgmt.v1.Management.RotateIntermediateCa:input_type -> anx.mgmt.v1.RotateIntermediateCaRequest
+	46, // 33: anx.mgmt.v1.Management.AddLinks:input_type -> anx.mgmt.v1.AddLinksRequest
+	48, // 34: anx.mgmt.v1.Management.RemoveLinks:input_type -> anx.mgmt.v1.RemoveLinksRequest
+	50, // 35: anx.mgmt.v1.Management.RotateLinkKey:input_type -> anx.mgmt.v1.RotateLinkKeyRequest
+	55, // 36: anx.mgmt.v1.Management.LinkStats:input_type -> anx.mgmt.v1.LinkStatsRequest
+	53, // 37: anx.mgmt.v1.Management.SetLinkRoutes:input_type -> anx.mgmt.v1.SetLinkRoutesRequest
+	60, // 38: anx.mgmt.v1.Management.SetReverseDials:input_type -> anx.mgmt.v1.SetReverseDialsRequest
+	22, // 39: anx.mgmt.v1.Management.GetServerKeys:input_type -> anx.mgmt.v1.GetServerKeysRequest
+	24, // 40: anx.mgmt.v1.Management.RotateServerKey:input_type -> anx.mgmt.v1.RotateServerKeyRequest
+	26, // 41: anx.mgmt.v1.Management.ReloadServerKeys:input_type -> anx.mgmt.v1.ReloadServerKeysRequest
+	2,  // 42: anx.mgmt.v1.Management.AddUsers:output_type -> anx.mgmt.v1.AddUsersResponse
+	4,  // 43: anx.mgmt.v1.Management.RemoveUsers:output_type -> anx.mgmt.v1.RemoveUsersResponse
+	7,  // 44: anx.mgmt.v1.Management.GetTraffic:output_type -> anx.mgmt.v1.GetTrafficResponse
+	10, // 45: anx.mgmt.v1.Management.GetOnline:output_type -> anx.mgmt.v1.GetOnlineResponse
+	14, // 46: anx.mgmt.v1.Management.SetJacket:output_type -> anx.mgmt.v1.SetJacketResponse
+	16, // 47: anx.mgmt.v1.Management.PushShapeProfile:output_type -> anx.mgmt.v1.PushShapeProfileResponse
+	20, // 48: anx.mgmt.v1.Management.Stats:output_type -> anx.mgmt.v1.StatsResponse
+	30, // 49: anx.mgmt.v1.Management.RotateListeners:output_type -> anx.mgmt.v1.RotateListenersResponse
+	32, // 50: anx.mgmt.v1.Management.SetIngressPool:output_type -> anx.mgmt.v1.SetIngressPoolResponse
+	34, // 51: anx.mgmt.v1.Management.IssueDevice:output_type -> anx.mgmt.v1.IssueDeviceResponse
+	36, // 52: anx.mgmt.v1.Management.RevokeDevice:output_type -> anx.mgmt.v1.RevokeDeviceResponse
+	39, // 53: anx.mgmt.v1.Management.ListDevices:output_type -> anx.mgmt.v1.ListDevicesResponse
+	41, // 54: anx.mgmt.v1.Management.SetDeviceLimit:output_type -> anx.mgmt.v1.SetDeviceLimitResponse
+	43, // 55: anx.mgmt.v1.Management.RotateIntermediateCa:output_type -> anx.mgmt.v1.RotateIntermediateCaResponse
+	47, // 56: anx.mgmt.v1.Management.AddLinks:output_type -> anx.mgmt.v1.AddLinksResponse
+	49, // 57: anx.mgmt.v1.Management.RemoveLinks:output_type -> anx.mgmt.v1.RemoveLinksResponse
+	51, // 58: anx.mgmt.v1.Management.RotateLinkKey:output_type -> anx.mgmt.v1.RotateLinkKeyResponse
+	58, // 59: anx.mgmt.v1.Management.LinkStats:output_type -> anx.mgmt.v1.LinkStatsResponse
+	54, // 60: anx.mgmt.v1.Management.SetLinkRoutes:output_type -> anx.mgmt.v1.SetLinkRoutesResponse
+	61, // 61: anx.mgmt.v1.Management.SetReverseDials:output_type -> anx.mgmt.v1.SetReverseDialsResponse
+	23, // 62: anx.mgmt.v1.Management.GetServerKeys:output_type -> anx.mgmt.v1.GetServerKeysResponse
+	25, // 63: anx.mgmt.v1.Management.RotateServerKey:output_type -> anx.mgmt.v1.RotateServerKeyResponse
+	27, // 64: anx.mgmt.v1.Management.ReloadServerKeys:output_type -> anx.mgmt.v1.ReloadServerKeysResponse
+	42, // [42:65] is the sub-list for method output_type
+	19, // [19:42] is the sub-list for method input_type
+	19, // [19:19] is the sub-list for extension type_name
+	19, // [19:19] is the sub-list for extension extendee
+	0,  // [0:19] is the sub-list for field type_name
 }
 
 func init() { file_anx_mgmt_v1_mgmt_proto_init() }
@@ -3596,7 +4209,7 @@ func file_anx_mgmt_v1_mgmt_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_anx_mgmt_v1_mgmt_proto_rawDesc), len(file_anx_mgmt_v1_mgmt_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   55,
+			NumMessages:   62,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

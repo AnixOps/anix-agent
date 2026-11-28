@@ -43,6 +43,8 @@ type Accept struct {
 	ServerName string
 	// Sources are the egress source addresses, at most one per family.
 	Sources []netip.Addr
+	// PrivateTargets are exact LAN IP and port grants for this link.
+	PrivateTargets []string
 	// Next is the ANX-Line link accepted traffic is relayed into when the
 	// plan forwards the transport into a dialing anx_line transport (a
 	// relay hop), nil when it leaves by an egress.
@@ -127,6 +129,9 @@ func Accepts(plan *networkv1.NetworkPlan) ([]Accept, error) {
 		}
 		if forwarding := forwarded[transport.GetId()]; forwarding != nil {
 			if next := forwarding.GetTransportId(); next != "" {
+				if len(forwarding.GetPrivateTargets()) != 0 {
+					return nil, fmt.Errorf("transport %s: private target grants require a local egress", transport.GetId())
+				}
 				into := transports[next]
 				if into.GetKind() != network.TransportAnxLine || into.GetRole() != networkv1.TransportRole_TRANSPORT_ROLE_DIAL {
 					return nil, fmt.Errorf("transport %s: forwarded into transport %q, which is not a dialing anx_line transport of the plan", transport.GetId(), next)
@@ -156,6 +161,14 @@ func Accepts(plan *networkv1.NetworkPlan) ([]Accept, error) {
 			if egress == nil {
 				return nil, fmt.Errorf("transport %s: forwarded to egress %q, which is not in the plan", transport.GetId(), id)
 			}
+			for _, target := range forwarding.GetPrivateTargets() {
+				addr, err := netip.ParseAddrPort(target)
+				if err != nil || addr.Port() == 0 || addr.Addr().Zone() != "" || !addr.Addr().Unmap().IsPrivate() {
+					return nil, fmt.Errorf("transport %s: invalid private target %q", transport.GetId(), target)
+				}
+				accept.PrivateTargets = append(accept.PrivateTargets, netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port()).String())
+			}
+			sort.Strings(accept.PrivateTargets)
 			if source := egress.GetSource(); source != "" && source != network.SourceAuto {
 				address, err := netip.ParseAddr(source)
 				if err != nil {

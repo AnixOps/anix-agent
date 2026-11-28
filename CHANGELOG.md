@@ -4,6 +4,9 @@
 
 ### Added
 
+- Apply exact private target grants from the forwarding plan to the
+  corresponding accepting link, and clear the grants when the plan changes.
+
 - Intranet mesh, region: the Agent passes the `region` object of the `mesh`
   member unchanged as the top-level `region` of `PUT /v1/mesh` (and on replay
   after a kernel restart), only to a kernel that lists `mesh_region_probe`;
