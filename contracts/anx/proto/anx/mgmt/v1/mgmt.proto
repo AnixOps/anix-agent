@@ -38,6 +38,12 @@ service Management {
   rpc SetLinkRoutes(SetLinkRoutesRequest) returns (SetLinkRoutesResponse);
   // Egress side: keep idle outbound connections to a rendezvous node so the egress needs no listening port.
   rpc SetReverseDials(SetReverseDialsRequest) returns (SetReverseDialsResponse);
+  // Long-term server key rotation: the new key is generated on the node and never leaves it.
+  rpc GetServerKeys(GetServerKeysRequest) returns (GetServerKeysResponse);
+  rpc RotateServerKey(RotateServerKeyRequest) returns (RotateServerKeyResponse);
+  // After the key file was rotated by another process or by `anx-server rotate-key`, make this
+  // process read it again. Existing connections stay up.
+  rpc ReloadServerKeys(ReloadServerKeysRequest) returns (ReloadServerKeysResponse);
 }
 
 message User {
@@ -48,6 +54,8 @@ message User {
   // 0 = unlimited.
   uint64 speed_limit_bps = 3;
   uint32 device_limit = 4;
+  // Replaces this user's allowed LAN IP:port targets. Empty clears; not persisted.
+  repeated string private_targets = 5;
 }
 
 message AddUsersRequest { repeated User users = 1; }
@@ -77,6 +85,9 @@ message RealityJacket {
   // Fallback target host:port.
   string dest = 1;
   repeated string server_names = 2;
+  // Backup fallback targets (host:port), in order. When the target in use keeps failing the
+  // node moves to the next one and wraps around to dest. Setting the list starts again from dest.
+  repeated string backup_dests = 3;
 }
 message H2Jacket {
   string cert_path = 1;
@@ -123,9 +134,84 @@ message StatsResponse {
   uint64 handshake_failures = 1;
   uint64 fallbacks = 2;
   uint64 replay_rejects = 3;
+  // Connections with a plaintext-layer anomaly after a valid first packet (a second
+  // ChangeCipherSpec or later, a malformed ChangeCipherSpec, a plaintext handshake / alert
+  // record, an unknown content type, an undecryptable record, a bad record header); one per
+  // connection.
   uint64 probe_signatures = 4;
   repeated RegionStat regions = 5;
   UdpRelayStats udp = 6;
+  // The same ClientHello seen again inside the time window (replayed first packet).
+  uint64 hello_replays = 7;
+  // First packets with a timestamp older than this process start (replayed after a restart).
+  uint64 hello_stale = 8;
+  // Handshakes that timed out waiting for the client's Finished.
+  uint64 handshake_timeouts = 9;
+  // Fatal TLS alerts the server itself sent.
+  uint64 handshake_alerts = 10;
+  // Handshake-failure reactions that came from mirroring the fallback target.
+  uint64 dest_mirrored = 11;
+  // Authenticated connections handed to the fallback target as-is because its answer could
+  // not be borrowed (a HelloRetryRequest, or not TLS 1.3). Non-zero means the target must be
+  // replaced.
+  uint64 dest_unsuitable = 12;
+  // Handshakes whose server flight had a record-length target (the fallback target's own
+  // answer, or the configured profile) that could not be met, and went out unaligned.
+  // Persistently non-zero means the target's flight is shorter than the node's.
+  uint64 flight_unaligned = 13;
+  // Failed connections to the fallback target (including timeouts), and connections on which
+  // its ServerHello never arrived.
+  uint64 dest_connect_failures = 14;
+  // Handshakes during which the connection to the fallback target was lost while waiting.
+  uint64 mirror_lost = 15;
+  // Times the node moved to another fallback target; dest_active is the one in use (empty
+  // when none is configured).
+  uint64 dest_switches = 16;
+  string dest_active = 17;
+  // Time from handing the ClientHello to the fallback target until its ServerHello is read:
+  // sample count and p50 / p90 / p99 in milliseconds (histogram bucket upper bounds; above
+  // 5000 reads 10000). Cleared together with the counters on reset.
+  uint64 dest_hello_wait_count = 18;
+  uint64 dest_hello_wait_p50_ms = 19;
+  uint64 dest_hello_wait_p90_ms = 20;
+  uint64 dest_hello_wait_p99_ms = 21;
+  // Logins accepted with the first-generation handshake (all listeners of this process).
+  // Once it stops growing, `min_wire_gen` can be raised to 2.
+  uint64 auth_gen1 = 40;
+  // Logins accepted with the previous long-term key while it is still accepted (all listeners of
+  // this process). Once it stops growing, every client has moved to the new public key.
+  uint64 auth_prev_key = 41;
+  // TLS session resumption on the `reality` jacket. resumed: handshakes completed by resuming a
+  // session ticket. resume_declined: a ticket was offered by a known user but not accepted
+  // (unknown, expired or issued to another user), so a full handshake followed; grows for a while
+  // after a restart. resume_replays: a known ticket arrived on a connection that did not pass
+  // the first check, and the node answered it as a resumption. tickets_cached: tickets the node
+  // currently remembers (not cleared on reset).
+  uint64 resumed = 50;
+  uint64 resume_declined = 51;
+  uint64 resume_replays = 52;
+  uint64 tickets_cached = 53;
+}
+
+// Long-term server key ring. Keys are in the text form that goes into client configuration.
+message ServerKeyState {
+  string public_key = 1;
+  // The previous key while it is still accepted; empty and 0 when there is none.
+  string previous_public_key = 2;
+  uint64 previous_expires_unix = 3;
+}
+message GetServerKeysRequest {}
+message GetServerKeysResponse { ServerKeyState keys = 1; }
+message RotateServerKeyRequest {
+  // How long the previous key stays accepted; 0 = 604800 (7 days), at most 2592000 (30 days).
+  uint32 grace_secs = 1;
+}
+message RotateServerKeyResponse { ServerKeyState keys = 1; }
+message ReloadServerKeysRequest {}
+message ReloadServerKeysResponse {
+  ServerKeyState keys = 1;
+  // True when this call changed the keys in memory.
+  bool changed = 2;
 }
 
 message Listener {
@@ -199,6 +285,8 @@ message LinePolicy {
   uint32 quic_mtu_upper_bound = 14;
   // 0 = default.
   uint32 quic_initial_mtu = 15;
+  // Fixed fec group size: 0 = adaptive (default); 1-16 = fixed; > 16 rejected.
+  uint32 fec_group = 16;
 }
 
 message Link {

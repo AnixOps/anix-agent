@@ -89,6 +89,41 @@ func TestAccepts(t *testing.T) {
 	assert.ErrorContains(t, err, "32 bytes")
 }
 
+func TestPrivateTargetGrantUpdatesAndClears(t *testing.T) {
+	plan := acceptPlan()
+	plan.Forwarding[0].PrivateTargets = []string{"192.168.40.70:25565"}
+	accepts, err := Accepts(plan)
+	require.NoError(t, err)
+	require.Equal(t, []string{"192.168.40.70:25565"}, accepts[0].PrivateTargets)
+	require.Empty(t, accepts[1].PrivateTargets)
+
+	client := &grantClient{}
+	server := &server{wanted: accepts}
+	current := map[string]admitted{}
+	require.NoError(t, server.admit(client, current, nil, false))
+	require.Equal(t, accepts[0].PrivateTargets, client.users[0].GetPrivateTargets())
+
+	server.wanted[0].PrivateTargets = nil
+	require.NoError(t, server.admit(client, current, nil, false))
+	require.Len(t, client.users, 1)
+	require.Equal(t, "tr-a", client.users[0].GetExternalId())
+	require.Empty(t, client.users[0].GetPrivateTargets())
+}
+
+type grantClient struct {
+	anxmgmtpb.ManagementClient
+	users []*anxmgmtpb.User
+}
+
+func (c *grantClient) AddUsers(_ context.Context, request *anxmgmtpb.AddUsersRequest, _ ...grpc.CallOption) (*anxmgmtpb.AddUsersResponse, error) {
+	c.users = request.GetUsers()
+	response := &anxmgmtpb.AddUsersResponse{}
+	for _, user := range c.users {
+		response.UserIds = append(response.UserIds, []byte(user.GetExternalId()))
+	}
+	return response, nil
+}
+
 // relayPlan forwards tr-a into the dialing transport tr-n: this device is
 // a relay hop.
 func relayPlan() *networkv1.NetworkPlan {

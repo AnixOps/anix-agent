@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -539,8 +540,9 @@ func exited(process Process) error {
 
 // admitted is a link the process admits.
 type admitted struct {
-	key    []byte
-	userID []byte
+	key            []byte
+	userID         []byte
+	privateTargets []string
 }
 
 // admit makes the process admit exactly the wanted links. The first call
@@ -555,9 +557,13 @@ func (s *server) admit(client anxmgmtpb.ManagementClient, current map[string]adm
 	for _, accept := range wanted {
 		if have, ok := current[accept.LinkID]; ok && bytes.Equal(have.key, accept.LinkKey) {
 			keep[accept.LinkID] = true
-			continue
+			if slices.Equal(have.privateTargets, accept.PrivateTargets) {
+				continue
+			}
 		}
-		add = append(add, &anxmgmtpb.User{UserKey: accept.LinkKey, ExternalId: accept.LinkID})
+		add = append(add, &anxmgmtpb.User{
+			UserKey: accept.LinkKey, ExternalId: accept.LinkID, PrivateTargets: accept.PrivateTargets,
+		})
 		adding = append(adding, accept)
 	}
 	var remove [][]byte
@@ -593,7 +599,9 @@ func (s *server) admit(client anxmgmtpb.ManagementClient, current map[string]adm
 				return fmt.Errorf("add links: %d user ids for %d links", len(ids), len(adding))
 			}
 			for i, accept := range adding {
-				current[accept.LinkID] = admitted{key: accept.LinkKey, userID: ids[i]}
+				current[accept.LinkID] = admitted{
+					key: accept.LinkKey, userID: ids[i], privateTargets: slices.Clone(accept.PrivateTargets),
+				}
 			}
 			return nil
 		}
