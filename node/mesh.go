@@ -706,7 +706,6 @@ func (c *meshComponent) send(send func(*agentv1pb.PackageReport) error, kind, ve
 	})
 }
 
-// hasAlert tells whether alerts has one of code.
 // bridgeUndecidable tells whether alerts hold a code after which the
 // bridge state cannot be told: the bridge lock is held by another process,
 // or the kernel's start-up cleanup failed. Both leave rules that may still
@@ -716,6 +715,7 @@ func bridgeUndecidable(alerts []panel.MeshAlert) bool {
 		hasAlert(alerts, panel.MeshAlertExternalBridgeCleanupFailed)
 }
 
+// hasAlert tells whether alerts has one of code.
 func hasAlert(alerts []panel.MeshAlert, code string) bool {
 	for _, alert := range alerts {
 		if alert.Code == code {
