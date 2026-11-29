@@ -57,7 +57,7 @@ anx-server 只作为独立进程，经 gRPC、HTTP 管理接口、配置文件�
 - 测试命令（CI 同款）：`GOEXPERIMENT=jsonv2 GOWORK=off go test ./... -count=1`。
 - Go 版本见 `go.mod`；需要 `GOEXPERIMENT=jsonv2`。
 - 合并走 GitHub 合并队列：PR 上跑快速检查，合并队列（`merge_group`）每批跑一次完整检查，
-  唯一必需检查是 ci.yml 的 “CI summary”；合并到 main 后不再重跑 CI。用自动合并 / “Merge when ready” 入队。
+  必需检查是 ci.yml 的 “CI summary” 与 release.yml 的 “build (linux-64)”“build (linux-arm64-v8a)”；合并到 main 后不再重跑 CI。用自动合并 / “Merge when ready” 入队。
 - 版本号规则：5.0.0 起 Control 与 Agent 主版本号.次版本号相同（版本线），补丁号各自独立；
   兼容性由协议修订号决定（`node/agent_control.go` 的 `ProtocolRevision`、`KernelMinVersion`，
   规则见 Control 仓库 `docs/reference/agent-versioning.md`）。实现了 Control 新修订号的契约变更时
