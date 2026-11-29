@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AnixOps/anix-agent/v5/api/agent/pki"
 	agentcontrol "github.com/AnixOps/anix-control/sdk/agentcontrol"
 	agentv1pb "github.com/AnixOps/anix-control/sdk/api/agent/v1"
 	"github.com/stretchr/testify/require"
@@ -45,16 +46,18 @@ type fakeControl struct {
 	agentCAKey  *ecdsa.PrivateKey
 	agentCACert *x509.Certificate
 
-	mu          sync.Mutex
-	mode        string
-	lifetime    time.Duration
-	pkiEnabled  bool
-	credentials map[string]bool // one-time credential -> used
-	revoked     map[string]bool
-	issued      []string
-	enrolls     []fakeEnroll
-	renews      []fakeRenew
-	streams     []fakeStreamAuth
+	mu         sync.Mutex
+	mode       string
+	lifetime   time.Duration
+	pkiEnabled bool
+	// renewExpired: Renew accepts a certificate expired within the grace.
+	renewExpired bool
+	credentials  map[string]bool // one-time credential -> used
+	revoked      map[string]bool
+	issued       []string
+	enrolls      []fakeEnroll
+	renews       []fakeRenew
+	streams      []fakeStreamAuth
 	// serverNames are the TLS server names the handshakes asked for.
 	serverNames []string
 }
@@ -166,6 +169,12 @@ func (f *fakeControl) setLifetime(lifetime time.Duration) {
 	f.mu.Unlock()
 }
 
+func (f *fakeControl) setRenewExpired(on bool) {
+	f.mu.Lock()
+	f.renewExpired = on
+	f.mu.Unlock()
+}
+
 func (f *fakeControl) addCredential(credential string) {
 	f.mu.Lock()
 	f.credentials[credential] = false
@@ -221,10 +230,26 @@ func peerChain(ctx context.Context) []*x509.Certificate {
 
 // verifyPeer checks a presented certificate as agentpki.VerifyPeer does.
 func (f *fakeControl) verifyPeer(chain []*x509.Certificate) (*x509.Certificate, error) {
+	return f.checkPeer(chain, false)
+}
+
+// checkPeer is verifyPeer; renewal accepts a certificate that expired within
+// the grace, when the fake is set to (an older Control does not).
+func (f *fakeControl) checkPeer(chain []*x509.Certificate, renewal bool) (*x509.Certificate, error) {
 	roots := x509.NewCertPool()
 	roots.AddCert(f.agentCACert)
 	leaf := chain[0]
-	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+	at := time.Now()
+	if at.After(leaf.NotAfter) {
+		f.mu.Lock()
+		grace := renewal && f.renewExpired
+		f.mu.Unlock()
+		if !grace || at.Sub(leaf.NotAfter) > pki.ExpiredRenewalGrace {
+			return nil, status.Error(codes.Unauthenticated, "agent client certificate expired")
+		}
+		at = leaf.NotAfter
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, CurrentTime: at, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
 		return nil, status.Error(codes.Unauthenticated, "the client certificate is not a valid agent certificate of this cluster")
 	}
 	identity, err := agentcontrol.AgentIdentityFromCertificate(leaf)
@@ -330,7 +355,7 @@ func (f *fakeControl) renew(ctx context.Context, request *agentv1pb.RenewAgentCe
 		return nil, status.Error(codes.Unauthenticated, "renewal requires the current agent client certificate")
 	}
 	record.serial = hex.EncodeToString(chain[0].SerialNumber.Bytes())
-	if _, err := f.verifyPeer(chain); err != nil {
+	if _, err := f.checkPeer(chain, true); err != nil {
 		if status.Convert(err).Message() == "agent client certificate revoked" {
 			return nil, status.Error(codes.Unauthenticated, "agent certificate revoked")
 		}

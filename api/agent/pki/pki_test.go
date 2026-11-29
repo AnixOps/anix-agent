@@ -196,7 +196,8 @@ func TestStoreSavesPrivatelyAndLoadsTheSameIdentity(t *testing.T) {
 	assert.Equal(t, StateValid, status.State)
 	assert.Equal(t, 1, status.CAs)
 	assert.Equal(t, StateRenewalDue, store.Inspect(identity.RenewAfter.Add(time.Second)).State)
-	assert.Equal(t, StateExpired, store.Inspect(identity.NotAfter).State)
+	assert.Equal(t, StateExpiredRenewable, store.Inspect(identity.NotAfter).State)
+	assert.Equal(t, StateExpired, store.Inspect(identity.NotAfter.Add(ExpiredRenewalGrace+time.Second)).State)
 
 	stores, err := List(root)
 	require.NoError(t, err)

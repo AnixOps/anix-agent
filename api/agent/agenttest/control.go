@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AnixOps/anix-agent/v5/api/agent/pki"
 	agentcontrol "github.com/AnixOps/anix-control/sdk/agentcontrol"
 	agentv1pb "github.com/AnixOps/anix-control/sdk/api/agent/v1"
 	"github.com/AnixOps/anix-control/sdk/forward/wire"
@@ -856,7 +857,13 @@ func peerChain(ctx context.Context) []*x509.Certificate {
 }
 
 func (c *Control) verifyPeer(ctx context.Context, chain []*x509.Certificate) (*x509.Certificate, error) {
-	leaf, identity, err := c.verifyCertificate(ctx, chain)
+	return c.checkPeer(ctx, chain, false)
+}
+
+// checkPeer is verifyPeer; renewal accepts a certificate that expired at most
+// pki.ExpiredRenewalGrace ago, as Control's Renew does.
+func (c *Control) checkPeer(ctx context.Context, chain []*x509.Certificate, renewal bool) (*x509.Certificate, error) {
+	leaf, identity, err := c.checkCertificate(ctx, chain, renewal)
 	if err != nil {
 		return nil, err
 	}
@@ -870,6 +877,10 @@ func (c *Control) verifyPeer(ctx context.Context, chain []*x509.Certificate) (*x
 // certificate principal does: issued by the agent CA, not refused, of this
 // cluster; any node.
 func (c *Control) verifyCertificate(ctx context.Context, chain []*x509.Certificate) (*x509.Certificate, agentcontrol.AgentIdentity, error) {
+	return c.checkCertificate(ctx, chain, false)
+}
+
+func (c *Control) checkCertificate(ctx context.Context, chain []*x509.Certificate, renewal bool) (*x509.Certificate, agentcontrol.AgentIdentity, error) {
 	roots := x509.NewCertPool()
 	roots.AddCert(c.agentCACert)
 	leaf := chain[0]
@@ -883,7 +894,14 @@ func (c *Control) verifyCertificate(ctx context.Context, chain []*x509.Certifica
 	if refusal != "" {
 		return nil, none, refuse(ctx, codes.Unauthenticated, refusal, "the agent certificate is refused")
 	}
-	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+	at := time.Now()
+	if at.After(leaf.NotAfter) {
+		if !renewal || at.Sub(leaf.NotAfter) > pki.ExpiredRenewalGrace {
+			return nil, none, refuse(ctx, codes.Unauthenticated, agentcontrol.ErrorCodeCertExpired, "the agent certificate expired")
+		}
+		at = leaf.NotAfter
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, CurrentTime: at, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
 		return nil, none, refuse(ctx, codes.Unauthenticated, agentcontrol.ErrorCodeCertInvalid, "the client certificate is not a valid agent certificate of this cluster")
 	}
 	identity, err := agentcontrol.AgentIdentityFromCertificate(leaf)
@@ -1011,7 +1029,7 @@ func (c *Control) Renew(ctx context.Context, request *agentv1pb.RenewAgentCertif
 	if len(chain) == 0 {
 		return nil, refuse(ctx, codes.Unauthenticated, agentcontrol.ErrorCodeCertInvalid, "renewal requires the current agent client certificate")
 	}
-	if _, err := c.verifyPeer(ctx, chain); err != nil {
+	if _, err := c.checkPeer(ctx, chain, true); err != nil {
 		return nil, err
 	}
 	certificate, err := c.issue(request.CsrDer)

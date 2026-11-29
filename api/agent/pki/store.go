@@ -345,11 +345,13 @@ type Status struct {
 
 // Identity states of Status.
 const (
-	StateValid       = "valid"
-	StateRenewalDue  = "renewal-due"
-	StateExpired     = "expired"
-	StateNotEnrolled = "not-enrolled"
-	StateInvalid     = "invalid"
+	StateValid      = "valid"
+	StateRenewalDue = "renewal-due"
+	// StateExpiredRenewable: expired, but Control still renews it.
+	StateExpiredRenewable = "expired-renewable"
+	StateExpired          = "expired"
+	StateNotEnrolled      = "not-enrolled"
+	StateInvalid          = "invalid"
 )
 
 // Inspect describes the node's stored identity at now.
@@ -369,6 +371,8 @@ func (s *Store) Inspect(now time.Time) Status {
 	status.EnrolledAt, status.RenewedAt, status.Bootstrap = identity.EnrolledAt, identity.RenewedAt, identity.Bootstrap
 	status.CAs = len(identity.TrustBundle)
 	switch {
+	case identity.Renewable(now):
+		status.State = StateExpiredRenewable
 	case identity.Expired(now):
 		status.State = StateExpired
 	case identity.RenewalDue(now):
