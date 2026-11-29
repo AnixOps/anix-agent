@@ -3,18 +3,27 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/AnixOps/anix-agent/v5/api/panel"
+	"github.com/AnixOps/anix-agent/v5/mesh"
 )
 
-const legacySourceJSON = `{"tag":"mesh-old","type":"mesh","config_version":1,` +
-	`"network":{"name":"old","secret":"legacy-secret-value","secure_mode":true,"cipher":"aes-gcm","kind":"legacy"},` +
-	`"node":{"address":"10.9.0.2/24","listen":{"port":4000}},` +
-	`"peers":[{"address":"1.2.3.4:4000"}],"subnets":["192.168.1.0/24"],"routing":{"paths":[]}}`
+// legacySourceJSON is the shape the standalone installer's importer writes
+// (the kernel's mesh configuration: no type, no tag; listen is a list,
+// peers are objects, subnets an object).
+const legacySourceJSON = `{"config_version":1,` +
+	`"network":{"name":"office","secret":"legacy-secret-value","kind":"legacy","secure_mode":false,"cipher":"aes-256-gcm"},` +
+	`"node":{"address":"10.126.0.5/24","address_v6":"fd00::5/64","role":"full","hostname":"edge-1","mtu":1380,"relay":false,` +
+	`"listen":[{"transport":"tcp","port":20010},{"transport":"udp","port":20010}]},` +
+	`"peers":[{"server":"peer.example","port":20010,"transport":"tcp"}],` +
+	`"subnets":{"advertise":["192.168.10.0/24"]},"routing":{"policy":"latency"}}`
 
 func requireLegacyKeeping(t *testing.T) {
 	t.Helper()
@@ -24,7 +33,14 @@ func requireLegacyKeeping(t *testing.T) {
 }
 
 func legacyMember(id, name string) string {
-	return `,"mesh":{"networks":[{"id":"` + id + `","name":"` + name + `","secret":"s","secure_mode":true,"address":"10.150.0.5/16"}]}`
+	return legacyMemberKind(id, name, "")
+}
+
+func legacyMemberKind(id, name, kind string) string {
+	if kind != "" {
+		kind = `,"kind":"` + kind + `"`
+	}
+	return `,"mesh":{"networks":[{"id":"` + id + `","name":"` + name + `","secret":"s","secure_mode":true,"address":"10.150.0.5/16"` + kind + `}]}`
 }
 
 func writeLegacySource(t *testing.T, c *meshComponent, content string) {
@@ -34,17 +50,13 @@ func writeLegacySource(t *testing.T, c *meshComponent, content string) {
 	}
 }
 
-func legacyRecordNetworks(t *testing.T, c *meshComponent) []panel.MeshNetwork {
+func legacyRecordItems(t *testing.T, c *meshComponent) []mesh.KeptLegacy {
 	t.Helper()
-	data, err := os.ReadFile(c.legacyPath)
+	items, err := mesh.LoadLegacyRecord(c.legacyPath)
 	if err != nil {
 		t.Fatalf("record: %v", err)
 	}
-	var record legacyRecord
-	if err := json.Unmarshal(data, &record); err != nil || record.Version != 1 {
-		t.Fatalf("record = %s, %v", data, err)
-	}
-	return record.Networks
+	return items
 }
 
 func lastApplied(kernel *fakeMesh) []panel.MeshNetwork {
@@ -59,7 +71,16 @@ func networkIDs(networks []panel.MeshNetwork) []string {
 	return ids
 }
 
-func TestMeshLegacyNoSourceWritesEmptyRecord(t *testing.T) {
+func alertDetail(entry panel.MeshNetworkStatus, code string) (string, bool) {
+	for _, alert := range entry.Alerts {
+		if alert.Code == code {
+			return alert.Detail, true
+		}
+	}
+	return "", false
+}
+
+func TestMeshLegacyNoSourceKeepsNothingAndWritesNoRecord(t *testing.T) {
 	requireLegacyKeeping(t)
 	kernel := &fakeMesh{supported: true}
 	c := testMeshComponent(t, kernel, nil)
@@ -69,8 +90,8 @@ func TestMeshLegacyNoSourceWritesEmptyRecord(t *testing.T) {
 	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn"}) {
 		t.Fatalf("applied = %v", ids)
 	}
-	if got := legacyRecordNetworks(t, c); len(got) != 0 {
-		t.Fatalf("record = %+v", got)
+	if _, err := os.Stat(c.legacyPath); !os.IsNotExist(err) {
+		t.Fatalf("record written: %v", err)
 	}
 	status, _, _ := c.status(context.Background())
 	if len(status.Networks) != 1 || hasAlert(status.Networks[0].Alerts, panel.MeshAlertLegacyNetworkUnmanaged) {
@@ -78,7 +99,7 @@ func TestMeshLegacyNoSourceWritesEmptyRecord(t *testing.T) {
 	}
 }
 
-func TestMeshLegacyKeptThenReplacedByThePanel(t *testing.T) {
+func TestMeshLegacyKeptFromTheRealFormat(t *testing.T) {
 	requireLegacyKeeping(t)
 	kernel := &fakeMesh{supported: true}
 	c := testMeshComponent(t, kernel, nil)
@@ -90,45 +111,214 @@ func TestMeshLegacyKeptThenReplacedByThePanel(t *testing.T) {
 		t.Fatalf("applied = %v", ids)
 	}
 	kept := lastApplied(kernel)[1]
-	if kept.Name != "old" || kept.Secret != "legacy-secret-value" || kept.Kind != panel.MeshKindLegacy || kept.NativeKeys != nil {
+	if kept.Name != "office" || kept.Kind != panel.MeshKindLegacy || kept.NativeKeys != nil {
 		t.Fatalf("kept = %+v", kept)
 	}
-	if got := legacyRecordNetworks(t, c); len(got) != 1 || got[0].Name != "old" {
-		t.Fatalf("record = %+v", got)
+	// The layered object goes as it is: hostname, mtu and relay survive.
+	for _, field := range []string{`"hostname":"edge-1"`, `"mtu":1380`, `"relay":false`, `"policy":"latency"`, `"advertise"`} {
+		if !strings.Contains(string(kept.Layered), field) {
+			t.Fatalf("layered lost %s: %s", field, kept.Layered)
+		}
+	}
+	items := legacyRecordItems(t, c)
+	if len(items) != 1 || items[0].ID != "legacy-local" || items[0].Name != "office" {
+		t.Fatalf("record = %+v", items)
 	}
 	if info, err := os.Stat(c.legacyPath); err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("record mode: %v, %v", info, err)
 	}
 	status, _, _ := c.status(context.Background())
-	if len(status.Networks) != 2 || !hasAlert(status.Networks[1].Alerts, panel.MeshAlertLegacyNetworkUnmanaged) ||
-		hasAlert(status.Networks[0].Alerts, panel.MeshAlertLegacyNetworkUnmanaged) {
+	if len(status.Networks) != 2 || hasAlert(status.Networks[0].Alerts, panel.MeshAlertLegacyNetworkUnmanaged) {
 		t.Fatalf("status = %+v", status)
+	}
+	detail, ok := alertDetail(status.Networks[1], panel.MeshAlertLegacyNetworkUnmanaged)
+	if !ok || detail != "kept from the local installer configuration: legacy network office is not delivered by the panel" {
+		t.Fatalf("alerts = %+v", status.Networks[1].Alerts)
 	}
 	payload, err := json.Marshal(status)
 	if err != nil || strings.Contains(string(payload), "legacy-secret-value") {
 		t.Fatalf("status leaks the secret: %s, %v", payload, err)
 	}
+}
 
-	// The panel delivers the same name: its item replaces the local one.
-	if err := c.apply(meshSnapshot(legacyMember("eu", "old"))); err != nil {
+func TestMeshLegacyRecordWrittenByKeepLegacyIsRead(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	// The record a root `mesh takeover` left; the source is gone.
+	writeLegacySource(t, c, legacySourceJSON)
+	if err := mesh.KeepLegacy(c.legacySource, c.legacyPath, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(c.legacySource); err != nil {
+		t.Fatal(err)
+	}
+	c.legacyKeep = func(string, string, map[string]bool) error { return errors.New("the record exists: no keeping") }
+	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
+		t.Fatal(err)
+	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn", "legacy-local"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+}
+
+func TestMeshLegacyPanelLegacyReplacesOnlyOnceRunning(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true, failures: map[string]*panel.MeshFailure{"eu": {Code: "starting"}}}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, legacySourceJSON)
+	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
+		t.Fatal(err)
+	}
+	// The panel delivers the same name as a legacy network.
+	if err := c.apply(meshSnapshot(legacyMemberKind("eu", "office", "legacy"))); err != nil {
 		t.Fatal(err)
 	}
 	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"eu"}) {
 		t.Fatalf("applied = %v", ids)
 	}
-	if got := legacyRecordNetworks(t, c); len(got) != 0 {
-		t.Fatalf("record = %+v", got)
-	}
-	status, _, _ = c.status(context.Background())
-	if len(status.Networks) != 1 || hasAlert(status.Networks[0].Alerts, panel.MeshAlertLegacyNetworkUnmanaged) {
+	// The kernel does not run it yet: the record keeps the local one.
+	status, _, _ := c.status(context.Background())
+	if len(status.Networks) != 1 || status.Networks[0].Running {
 		t.Fatalf("status = %+v", status)
 	}
-	// Gone for good: the panel dropping it again does not bring it back.
+	if items := legacyRecordItems(t, c); len(items) != 1 {
+		t.Fatalf("record = %+v", items)
+	}
+	// Still not: the record stays, and the local one is not submitted.
+	c.status(context.Background())
+	if items := legacyRecordItems(t, c); len(items) != 1 {
+		t.Fatalf("record = %+v", items)
+	}
+	// It runs now: the local one leaves the record.
+	delete(kernel.failures, "eu")
+	status, _, _ = c.status(context.Background())
+	if len(status.Networks) != 1 || !status.Networks[0].Running || hasAlert(status.Networks[0].Alerts, panel.MeshAlertLegacyNetworkUnmanaged) {
+		t.Fatalf("status = %+v", status)
+	}
+	if items := legacyRecordItems(t, c); len(items) != 0 {
+		t.Fatalf("record = %+v", items)
+	}
+	// Gone for good: the panel dropping it does not bring it back.
 	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
 		t.Fatal(err)
 	}
 	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn"}) {
 		t.Fatalf("applied = %v", ids)
+	}
+}
+
+func TestMeshLegacyPanelManagedOfTheSameNameIsNotApplied(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, legacySourceJSON)
+	for _, kind := range []string{"managed", "", "bogus"} {
+		if err := c.apply(meshSnapshot(legacyMemberKind("eu", "office", kind))); err != nil {
+			t.Fatal(err)
+		}
+		if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"legacy-local"}) {
+			t.Fatalf("kind %q: applied = %v", kind, ids)
+		}
+		status, _, _ := c.status(context.Background())
+		if len(status.Networks) != 2 {
+			t.Fatalf("kind %q: status = %+v", kind, status)
+		}
+		panelEntry := status.Networks[0]
+		detail, ok := alertDetail(panelEntry, panel.MeshAlertLegacyNetworkUnmanaged)
+		if panelEntry.ID != "eu" || panelEntry.Running || panelEntry.Error != "" || !ok ||
+			detail != "a local legacy network has this name; the panel's network is not applied" {
+			t.Fatalf("kind %q: panel entry = %+v", kind, panelEntry)
+		}
+		if items := legacyRecordItems(t, c); len(items) != 1 {
+			t.Fatalf("kind %q: record = %+v", kind, items)
+		}
+	}
+}
+
+func TestMeshLegacyKeptIDGivesWayToAPanelNetwork(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, legacySourceJSON)
+	// First keep with a panel network on the preferred id.
+	if err := c.apply(meshSnapshot(legacyMember("legacy-local", "n"))); err != nil {
+		t.Fatal(err)
+	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"legacy-local", "legacy-local-2"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	if items := legacyRecordItems(t, c); items[0].ID != "legacy-local-2" {
+		t.Fatalf("record = %+v", items)
+	}
+	// A panel network takes the stored id: the kept one is renamed, once,
+	// in the record, and both networks are applied.
+	if err := c.apply(meshSnapshot(legacyMember("legacy-local-2", "other"))); err != nil {
+		t.Fatal(err)
+	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"legacy-local-2", "legacy-local"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	if applied := lastApplied(kernel); applied[0].Name != "other" || applied[1].Name != "office" {
+		t.Fatalf("applied = %+v", applied)
+	}
+	if items := legacyRecordItems(t, c); len(items) != 1 || items[0].ID != "legacy-local" {
+		t.Fatalf("record = %+v", items)
+	}
+	status, _, _ := c.status(context.Background())
+	if len(status.Networks) != 2 || !status.Networks[0].Running || hasAlert(status.Networks[0].Alerts, panel.MeshAlertLegacyNetworkUnmanaged) ||
+		!hasAlert(status.Networks[1].Alerts, panel.MeshAlertLegacyNetworkUnmanaged) {
+		t.Fatalf("status = %+v", status)
+	}
+	// Stable afterwards.
+	if err := c.apply(meshSnapshot(legacyMember("cn", "other"))); err != nil {
+		t.Fatal(err)
+	}
+	if items := legacyRecordItems(t, c); items[0].ID != "legacy-local" {
+		t.Fatalf("record = %+v", items)
+	}
+}
+
+func TestMeshLegacyKernelRefusingTheKeptNetworkStillRunsThePanels(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true, refuseKept: errors.New("anixcore mesh: bad field near legacy-secret-value")}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, legacySourceJSON)
+	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
+		t.Fatal(err)
+	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	status, _, _ := c.status(context.Background())
+	payload, _ := json.Marshal(status)
+	if len(status.Networks) != 2 || !status.Networks[0].Running || status.Networks[0].Error != "" || strings.Contains(string(payload), "legacy-secret-value") {
+		t.Fatalf("status = %s", payload)
+	}
+	detail, ok := alertDetail(status.Networks[1], panel.MeshAlertLegacyNetworkUnmanaged)
+	if !ok || detail != "the kernel refused the kept local legacy network; it is not applied" || status.Networks[1].Error != "" {
+		t.Fatalf("kept entry = %+v", status.Networks[1])
+	}
+	if items := legacyRecordItems(t, c); len(items) != 1 {
+		t.Fatalf("record = %+v", items)
+	}
+	// Still refused: the retry keeps the panel's networks running.
+	c.retry()
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	// Fixed: the retry applies it with the kept one.
+	kernel.refuseKept = nil
+	c.retry()
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn", "legacy-local"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	status, _, _ = c.status(context.Background())
+	if detail, _ := alertDetail(status.Networks[1], panel.MeshAlertLegacyNetworkUnmanaged); detail == legacyDetailRefused {
+		t.Fatalf("status = %+v", status)
+	}
+	if c.keptRefused {
+		t.Fatal("the refusal state stays after the fix")
 	}
 }
 
@@ -138,108 +328,255 @@ func TestMeshLegacyOtherKindsAreNotKept(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			kernel := &fakeMesh{supported: true}
 			c := testMeshComponent(t, kernel, nil)
-			writeLegacySource(t, c, `{"type":"mesh","config_version":1,"network":{"name":"old","secret":"x","secure_mode":true`+kind+`},"node":{"address":"10.9.0.2/24"}}`)
+			writeLegacySource(t, c, `{"config_version":1,"network":{"name":"old","secret":"x","secure_mode":true`+kind+`},"node":{"address":"10.9.0.2/24"}}`)
 			if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
 				t.Fatal(err)
 			}
 			if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn"}) {
 				t.Fatalf("applied = %v", ids)
 			}
-			if got := legacyRecordNetworks(t, c); len(got) != 0 {
-				t.Fatalf("record = %+v", got)
+			if items := legacyRecordItems(t, c); len(items) != 0 {
+				t.Fatalf("record = %+v", items)
 			}
 		})
 	}
 }
 
-func TestMeshLegacyUnreadableHoldsTheMesh(t *testing.T) {
+// A local configuration that cannot be used never holds the panel's
+// networks back: they are applied, each with the alert, and nothing is
+// recorded, so a later fix is still kept.
+func TestMeshLegacyUnusableSourceDoesNotHoldTheMesh(t *testing.T) {
 	requireLegacyKeeping(t)
+	cases := []struct {
+		name   string
+		source string
+		keep   func(source, record string, used map[string]bool) error
+		detail string
+	}{
+		{"permission", "", func(string, string, map[string]bool) error {
+			return fmt.Errorf("open: %w", mesh.ErrLegacyPermission)
+		}, "the local legacy configuration cannot be read by the Agent; run anix-agent mesh takeover as root"},
+		{"invalid", `{not json`, nil, "the local legacy configuration is invalid; the legacy network is not kept"},
+		{"missing secret", strings.Replace(legacySourceJSON, `"secret":"legacy-secret-value",`, ``, 1), nil,
+			"the local legacy configuration is invalid; the legacy network is not kept"},
+		{"io", "", func(string, string, map[string]bool) error { return errors.New("input/output error") },
+			"the local legacy configuration could not be read; retrying"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kernel := &fakeMesh{supported: true}
+			c := testMeshComponent(t, kernel, nil)
+			if tc.source != "" {
+				writeLegacySource(t, c, tc.source)
+			}
+			c.legacyKeep = tc.keep
+			if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
+				t.Fatal(err)
+			}
+			if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn"}) {
+				t.Fatalf("applied = %v", ids)
+			}
+			if _, err := os.Stat(c.legacyPath); !os.IsNotExist(err) {
+				t.Fatalf("record written: %v", err)
+			}
+			status, _, ok := c.status(context.Background())
+			if !ok || len(status.Networks) != 1 || !status.Networks[0].Running {
+				t.Fatalf("status = %+v", status)
+			}
+			if detail, found := alertDetail(status.Networks[0], panel.MeshAlertLegacyNetworkUnmanaged); !found || detail != tc.detail {
+				t.Fatalf("alerts = %+v", status.Networks[0].Alerts)
+			}
+			if c.legacyWarned == "" {
+				t.Fatal("the error was not logged")
+			}
+			// Fixed: the retry keeps it and the alert changes to the kept one.
+			c.legacyKeep = nil
+			writeLegacySource(t, c, legacySourceJSON)
+			c.retry()
+			if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn", "legacy-local"}) {
+				t.Fatalf("applied = %v", ids)
+			}
+			if items := legacyRecordItems(t, c); len(items) != 1 {
+				t.Fatalf("record = %+v", items)
+			}
+			if c.legacyWarned != "" {
+				t.Fatal("the logged error stays after the fix")
+			}
+		})
+	}
+}
+
+func TestMeshLegacyUnreadableSourceFile(t *testing.T) {
+	requireLegacyKeeping(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
 	kernel := &fakeMesh{supported: true}
 	c := testMeshComponent(t, kernel, nil)
-	writeLegacySource(t, c, `{not json`)
+	writeLegacySource(t, c, legacySourceJSON)
+	if err := os.Chmod(c.legacySource, 0); err != nil {
+		t.Fatal(err)
+	}
 	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
 		t.Fatal(err)
 	}
-	if len(kernel.applied) != 0 {
-		t.Fatalf("applied = %+v", kernel.applied)
-	}
-	if _, err := os.Stat(c.legacyPath); !os.IsNotExist(err) {
-		t.Fatalf("record written: %v", err)
-	}
-	status, _, ok := c.status(context.Background())
-	if !ok || len(status.Networks) != 1 || !hasAlert(status.Networks[0].Alerts, panel.MeshAlertLegacyNetworkUnmanaged) ||
-		status.Networks[0].Alerts[0].Detail != legacyDetailUnreadable {
+	status, _, _ := c.status(context.Background())
+	if detail, _ := alertDetail(status.Networks[0], panel.MeshAlertLegacyNetworkUnmanaged); detail != legacyDetailPermission {
 		t.Fatalf("status = %+v", status)
 	}
-	// Fixed: the retry applies it.
-	writeLegacySource(t, c, legacySourceJSON)
-	c.retry()
-	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn", "legacy-local"}) {
-		t.Fatalf("applied = %v", ids)
-	}
-	if got := legacyRecordNetworks(t, c); len(got) != 1 {
-		t.Fatalf("record = %+v", got)
-	}
 }
 
-func TestMeshLegacyInvalidItemIsUnreadable(t *testing.T) {
+func TestMeshLegacyDamagedRecordIsInvalid(t *testing.T) {
 	requireLegacyKeeping(t)
 	kernel := &fakeMesh{supported: true}
 	c := testMeshComponent(t, kernel, nil)
-	writeLegacySource(t, c, strings.Replace(legacySourceJSON, `"secret":"legacy-secret-value",`, ``, 1))
-	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil || len(kernel.applied) != 0 {
-		t.Fatalf("apply: %v, applied %+v", err, kernel.applied)
-	}
-}
-
-func TestMeshLegacyIDCollision(t *testing.T) {
-	requireLegacyKeeping(t)
-	kernel := &fakeMesh{supported: true}
-	c := testMeshComponent(t, kernel, nil)
-	writeLegacySource(t, c, legacySourceJSON)
-	if err := c.apply(meshSnapshot(legacyMember("legacy-local", "n"))); err != nil {
+	if err := os.WriteFile(c.legacyPath, []byte(`{"version":2,"networks":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"legacy-local", "legacy-local-2"}) {
-		t.Fatalf("applied = %v", ids)
-	}
-	if got := legacyRecordNetworks(t, c); got[0].ID != "legacy-local" {
-		t.Fatalf("record = %+v", got)
-	}
-}
-
-func TestMeshLegacyScannedOnce(t *testing.T) {
-	requireLegacyKeeping(t)
-	kernel := &fakeMesh{supported: true}
-	c := testMeshComponent(t, kernel, nil)
 	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
 		t.Fatal(err)
 	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	status, _, _ := c.status(context.Background())
+	if detail, _ := alertDetail(status.Networks[0], panel.MeshAlertLegacyNetworkUnmanaged); detail != legacyDetailInvalid {
+		t.Fatalf("status = %+v", status)
+	}
+}
+
+func TestMeshLegacyScannedOnceWhileTheRecordExists(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
 	writeLegacySource(t, c, legacySourceJSON)
+	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
+		t.Fatal(err)
+	}
+	// The operator leaves the legacy network on purpose: an empty record,
+	// whatever the source says.
+	if err := mesh.WriteLegacyRecord(c.legacyPath, nil); err != nil {
+		t.Fatal(err)
+	}
 	if err := c.apply(meshSnapshot(legacyMember("eu", "n"))); err != nil {
 		t.Fatal(err)
 	}
 	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"eu"}) {
 		t.Fatalf("applied = %v", ids)
 	}
+	// Deleting the record reads the source again.
+	if err := os.Remove(c.legacyPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.apply(meshSnapshot(legacyMember("na", "n"))); err != nil {
+		t.Fatal(err)
+	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"na", "legacy-local"}) {
+		t.Fatalf("applied = %v", ids)
+	}
 }
 
-func TestLegacyFromLayered(t *testing.T) {
+func TestMeshLegacyNotKeptOffLinux(t *testing.T) {
+	old := legacyKeeping
+	legacyKeeping = false
+	t.Cleanup(func() { legacyKeeping = old })
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, legacySourceJSON)
+	c.legacyKeep = func(string, string, map[string]bool) error {
+		t.Error("the local configuration was read")
+		return nil
+	}
+	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
+		t.Fatal(err)
+	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	if _, err := os.Stat(c.legacyPath); !os.IsNotExist(err) {
+		t.Fatalf("record written: %v", err)
+	}
+}
+
+func TestMeshLegacyInstallerHoldsTheMeshWhileItRuns(t *testing.T) {
 	requireLegacyKeeping(t)
-	item, err := legacyFromLayered([]byte(legacySourceJSON))
-	if err != nil || item == nil {
-		t.Fatalf("item %+v, %v", item, err)
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, map[string]bool{mesh.InstallerService: true})
+	// Without a takeover in the member, the installed installer is checked.
+	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
+		t.Fatal(err)
 	}
-	want := panel.MeshNetwork{
-		ID: "legacy-local", Name: "old", Secret: "legacy-secret-value", SecureMode: true, Cipher: "aes-gcm",
-		Kind: panel.MeshKindLegacy, Address: "10.9.0.2/24", Listen: json.RawMessage(`{"port":4000}`),
-		Peers: json.RawMessage(`[{"address":"1.2.3.4:4000"}]`), Subnets: json.RawMessage(`["192.168.1.0/24"]`),
-		Routing: json.RawMessage(`{"paths":[]}`),
+	if len(kernel.applied) != 1 {
+		t.Fatalf("applied without the installer installed: %+v", kernel.applied)
 	}
-	if !reflect.DeepEqual(*item, want) {
-		t.Fatalf("item = %+v", *item)
+	c = testMeshComponent(t, kernel, map[string]bool{mesh.InstallerService: true})
+	installed := filepath.Join(t.TempDir(), "anixops-mesh.service")
+	if err := os.WriteFile(installed, nil, 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := legacyFromLayered([]byte(`{"type":"other"}`)); err == nil {
-		t.Fatal("a configuration of another type was accepted")
+	c.installerFiles = []string{filepath.Join(t.TempDir(), "absent"), installed}
+	before := len(kernel.applied)
+	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
+		t.Fatal(err)
+	}
+	if len(kernel.applied) != before {
+		t.Fatalf("applied while the installer runs: %+v", kernel.applied)
+	}
+	status, _, _ := c.status(context.Background())
+	if len(status.Networks) != 1 || !hasAlert(status.Networks[0].Alerts, panel.MeshAlertTakeoverPending) ||
+		status.Takeover == nil || !status.Takeover.Found {
+		t.Fatalf("status = %+v", status)
+	}
+	if c.member.Takeover != nil {
+		t.Fatalf("the panel's member was changed: %+v", c.member.Takeover)
+	}
+}
+
+func TestMeshLegacyInstallerNamesGoToDetect(t *testing.T) {
+	requireLegacyKeeping(t)
+	var checked []string
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	c.takeover.Run = func(args ...string) error {
+		checked = append(checked, args[len(args)-1])
+		return context.Canceled
+	}
+	installed := filepath.Join(t.TempDir(), "anixops-mesh")
+	if err := os.WriteFile(installed, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c.installerFiles = []string{installed}
+	if err := c.apply(meshSnapshot(meshMember)); err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	for _, name := range checked {
+		found[name] = true
+	}
+	if !found[mesh.InstallerService] || !found["old.service"] {
+		t.Fatalf("checked = %v", checked)
+	}
+}
+
+func TestMeshLegacyKernelRefusalIsReportedWithoutItsText(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true, applyErr: errors.New("anixcore mesh: bad field near legacy-secret-value")}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, legacySourceJSON)
+	err := c.apply(meshSnapshot(legacyMember("cn", "n")))
+	if !errors.Is(err, errKernelRefusedKept) {
+		t.Fatalf("apply = %v", err)
+	}
+	status, _, _ := c.status(context.Background())
+	payload, _ := json.Marshal(status)
+	if len(status.Networks) != 2 || status.Networks[0].Error != errKernelRefusedKept.Error() ||
+		strings.Contains(string(payload), "legacy-secret-value") {
+		t.Fatalf("status = %s", payload)
+	}
+	// Without a kept network the kernel's text goes on as it was.
+	kernel = &fakeMesh{supported: true, applyErr: errors.New("kernel text")}
+	c = testMeshComponent(t, kernel, nil)
+	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err == nil || err.Error() != "kernel text" {
+		t.Fatalf("apply = %v", err)
 	}
 }

@@ -72,6 +72,53 @@ func TestMeshNetworksGoToTheKernelLayered(t *testing.T) {
 	}
 }
 
+func TestMeshLayeredNetworkGoesAsItIs(t *testing.T) {
+	api, server := newFakeAPI(t)
+	api.features = []string{meshFeature, meshNativeKeysFeature}
+	core := externalCore(t, server)
+	t.Cleanup(func() { _ = core.Close() })
+	layered := `{"config_version":1,"network":{"cipher":"aes-256-gcm","kind":"legacy","name":"office","secret":"s3cret","secure_mode":false},` +
+		`"node":{"address":"10.126.0.5/24","hostname":"edge","listen":[{"port":20010,"transport":"tcp"}],"mtu":1380,"relay":false,"role":"full"},` +
+		`"peers":[{"port":20010,"server":"peer.example","transport":"tcp"}],"routing":{"policy":"latency"},"subnets":{"advertise":["192.168.10.0/24"]}}`
+	kept := panel.MeshNetwork{ID: "legacy-local", Name: "office", Kind: panel.MeshKindLegacy, Layered: json.RawMessage(layered)}
+	if err := core.ApplyMesh([]panel.MeshNetwork{testMeshNetwork(), kept}); err != nil {
+		t.Fatal(err)
+	}
+	body := api.mesh[len(api.mesh)-1]
+	var sent struct {
+		Networks []json.RawMessage `json:"networks"`
+	}
+	raw, _ := json.Marshal(body)
+	if err := json.Unmarshal(raw, &sent); err != nil || len(sent.Networks) != 2 {
+		t.Fatalf("PUT /v1/mesh = %s, %v", raw, err)
+	}
+	want := layered[:len(layered)-1] + `,"tag":"mesh-legacy-local","type":"mesh"}`
+	// The sections are the source's, key by key, with the tag and type added.
+	var got, expected map[string]json.RawMessage
+	if err := json.Unmarshal(sent.Networks[1], &got); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(want), &expected); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(expected) {
+		t.Fatalf("sent %s\nwant %s", sent.Networks[1], want)
+	}
+	for key, value := range expected {
+		if string(got[key]) != string(value) {
+			t.Fatalf("%s: sent %s, want %s", key, got[key], value)
+		}
+	}
+	for _, field := range []string{`"hostname":"edge"`, `"mtu":1380`, `"relay":false`} {
+		if !strings.Contains(string(got["node"]), field) {
+			t.Fatalf("node lost %s: %s", field, got["node"])
+		}
+	}
+	if strings.Contains(string(sent.Networks[1]), "native_keys") {
+		t.Fatalf("sent %s", sent.Networks[1])
+	}
+}
+
 func TestMeshNeedsTheKernelFeature(t *testing.T) {
 	api, server := newFakeAPI(t)
 	core := externalCore(t, server)

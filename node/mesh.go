@@ -63,10 +63,27 @@ type meshComponent struct {
 	legacySource string
 	legacyPath   string
 	legacyWarned string
-	// merged are the networks last given to the kernel (the panel's and the
-	// kept local ones), keptIDs the ids of the kept ones.
-	merged  []panel.MeshNetwork
-	keptIDs map[string]bool
+	// legacyKeep keeps the local configuration into the record; nil is
+	// mesh.KeepLegacy. installerFiles tell the standalone installer is
+	// installed; nil is mesh.InstallerFiles. legacyMu serializes the
+	// record's changes.
+	legacyKeep     func(source, record string, used map[string]bool) error
+	installerFiles []string
+	legacyMu       sync.Mutex
+	// merged are the networks the status covers (the panel's and the kept
+	// local ones), keptIDs the ids of the kept ones; dropped the panel
+	// networks not given to the kernel for a kept one (by id, with the
+	// alert detail); replaced the kept ones a panel network replaces (kept
+	// name to its id); legacyAlert the alert on every panel network while
+	// the local configuration cannot be used.
+	merged      []panel.MeshNetwork
+	keptIDs     map[string]bool
+	dropped     map[string]string
+	replaced    map[string]string
+	legacyAlert string
+	// keptRefused: the kernel refused the list with the kept networks and
+	// runs the panel's alone.
+	keptRefused bool
 	// sendReport sends a mesh PackageReport; nil sends it on client's
 	// data plane (tests set it).
 	sendReport func(*agentv1pb.PackageReport) error
@@ -151,7 +168,7 @@ func (c *meshComponent) loop() {
 // program was taken over.
 func (c *meshComponent) retry() {
 	c.mu.Lock()
-	member, err, held := c.member, c.err, c.held
+	member, err, held, legacyAlert, keptRefused := c.member, c.err, c.held, c.legacyAlert, c.keptRefused
 	c.mu.Unlock()
 	// A held network waits for an updated kernel: no reapplying the others
 	// every minute until one of them may go.
@@ -162,7 +179,7 @@ func (c *meshComponent) retry() {
 			freed = freed || (held[network.ID] && !holdNow(network, nativeKeys))
 		}
 	}
-	if errors.Is(err, errLegacyUnreadable) || (member != nil && (freed || errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending))) {
+	if legacyAlert != "" || keptRefused || (member != nil && (freed || errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending))) {
 		_ = c.run(member)
 	}
 }
@@ -188,7 +205,7 @@ func (c *meshComponent) apply(snapshot *agentv1pb.ConfigSnapshot) error {
 	}
 	err = c.run(member)
 	c.signal()
-	if errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending) || errors.Is(err, errLegacyUnreadable) {
+	if errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending) {
 		return nil
 	}
 	return err
@@ -213,14 +230,21 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 	// deliver, in a slice of their own: the member stays as parsed.
 	// Only with a member: without one the node is not in the mesh, and
 	// the old program's takeover is not checked either.
-	var keptIDs map[string]bool
-	var legacyErr error
+	var plan legacyPlan
 	if member != nil {
-		networks, keptIDs, legacyErr = c.mergeLegacy(networks)
+		plan = c.mergeLegacy(networks)
+		networks = plan.submit
 	}
-	merged := networks
+	merged := plan.report
 	if member != nil {
-		if running := c.takeover.Detect(member.Takeover); len(running) > 0 {
+		// The standalone installer's program, when installed, is part of
+		// the takeover whether or not the panel names it: two programs
+		// must never share the address.
+		spec := member.Takeover
+		if legacyKeeping && mesh.InstallerInstalled(c.installerFiles) {
+			spec, _ = mesh.WithInstaller(spec)
+		}
+		if running := c.takeover.Detect(spec); len(running) > 0 {
 			took = &panel.MeshTakeoverResult{Found: true, Error: errTakeoverPending.Error()}
 		}
 	}
@@ -230,10 +254,8 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 	}
 	var err error
 	var held map[string]bool
+	keptRefused := false
 	switch {
-	case legacyErr != nil:
-		// Applying the panel's networks alone would drop the local one.
-		err = legacyErr
 	case len(networks) > 0 && !c.core.MeshSupported():
 		err = vCore.ErrMeshUnsupported
 	case len(networks) > 0 && took.Error != "":
@@ -246,13 +268,33 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 		}
 		c.core.SetMeshRegion(region)
 		err = c.core.ApplyMesh(networks)
+		if err != nil && plan.kept > 0 && !errors.Is(err, vCore.ErrMeshUnsupported) {
+			// The kept network comes from the node, not the panel: the
+			// kernel's text goes to the log only.
+			c.logger().WithError(err).Warn("The kernel refused the mesh networks, a kept local legacy network among them")
+			err = errKernelRefusedKept
+			// Once more without the kept ones: the panel's networks run.
+			var panelOnly []panel.MeshNetwork
+			for _, network := range plan.submit {
+				if network.Layered == nil {
+					panelOnly = append(panelOnly, network)
+				}
+			}
+			panelOnly, panelHeld := c.admissible(panelOnly)
+			if retryErr := c.core.ApplyMesh(panelOnly); retryErr == nil {
+				err, networks, held, keptRefused = nil, panelOnly, panelHeld, true
+				c.logger().Warn("Applied the panel's mesh networks without the kept local legacy network; retrying with it every minute")
+			} else {
+				c.logger().WithError(retryErr).Warn("The kernel also refused the panel's mesh networks alone")
+			}
+		}
 	}
 	if !took.Found {
 		took = nil
 	}
 	c.mu.Lock()
 	c.member, c.err, c.took, c.held = member, err, took, held
-	c.merged, c.keptIDs = merged, keptIDs
+	c.merged, c.keptIDs, c.dropped, c.replaced, c.legacyAlert, c.keptRefused = merged, plan.keptIDs, plan.dropped, plan.replaced, plan.alert, keptRefused
 	c.mu.Unlock()
 	if err == nil && len(networks) > 0 {
 		c.logger().WithField("networks", len(networks)).Info("Applied the mesh networks")
@@ -288,7 +330,7 @@ func (c *meshComponent) admissible(networks []panel.MeshNetwork) ([]panel.MeshNe
 func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, requests []panel.MeshRegionRequest, ok bool) {
 	c.mu.Lock()
 	member, applyErr, took, held := c.member, c.err, c.took, c.held
-	networks, keptIDs := c.merged, c.keptIDs
+	networks, keptIDs, dropped, legacyAlert, keptRefused := c.merged, c.keptIDs, c.dropped, c.legacyAlert, c.keptRefused
 	c.mu.Unlock()
 	status = panel.MeshStatus{Networks: []panel.MeshNetworkStatus{}, Takeover: took}
 	if member == nil {
@@ -367,9 +409,19 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 	}
 	for _, network := range networks {
 		entry, found := running[network.ID]
+		// A panel network not given to the kernel for a kept one is not
+		// the kernel's network of its id.
+		_, notGiven := dropped[network.ID]
+		if notGiven {
+			entry, found = panel.MeshNetworkStatus{}, false
+		}
 		if !found {
 			entry = panel.MeshNetworkStatus{ID: network.ID, Peers: []panel.MeshPeerStatus{}}
 			switch {
+			case notGiven:
+				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: dropped[network.ID]}}
+			case keptRefused && keptIDs[network.ID]:
+				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyDetailRefused}}
 			case applyErr == nil && held[network.ID]:
 				code, detail := network.MeshHold(false)
 				entry.Alerts = []panel.MeshAlert{{Code: code, Detail: detail}}
@@ -382,8 +434,6 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertUnsupported, Detail: applyErr.Error()}}
 			case errors.Is(applyErr, errTakeoverPending):
 				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertTakeoverPending, Detail: applyErr.Error()}}
-			case errors.Is(applyErr, errLegacyUnreadable):
-				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyDetailUnreadable}}
 			case applyErr != nil:
 				entry.Error = applyErr.Error()
 			default:
@@ -402,7 +452,7 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 			}
 		}
 		// The kernel runs the network without the bridge it does not take.
-		if bridge && !residue[network.ID] && meshSent(network.ExternalBridge) && !held[network.ID] && !holdNow(network, nativeKeys) && !hasAlert(entry.Alerts, panel.MeshAlertExternalBridgeUnsupported) {
+		if bridge && !notGiven && !residue[network.ID] && meshSent(network.ExternalBridge) && !held[network.ID] && !holdNow(network, nativeKeys) && !hasAlert(entry.Alerts, panel.MeshAlertExternalBridgeUnsupported) {
 			entry.Alerts = append(entry.Alerts, panel.MeshAlert{
 				Code:   panel.MeshAlertExternalBridgeUnsupported,
 				Detail: "the kernel does not take external_bridge, so it runs this network without the bridge; update it",
@@ -410,15 +460,22 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 		}
 		// The kernel runs the network on default routing, without the
 		// custom paths it does not take.
-		if paths && hasPaths(network.Routing) && !held[network.ID] && !holdNow(network, nativeKeys) && !hasAlert(entry.Alerts, panel.MeshAlertPathsUnsupported) {
+		if paths && !notGiven && hasPaths(network.Routing) && !held[network.ID] && !holdNow(network, nativeKeys) && !hasAlert(entry.Alerts, panel.MeshAlertPathsUnsupported) {
 			entry.Alerts = append(entry.Alerts, panel.MeshAlert{
 				Code:   panel.MeshAlertPathsUnsupported,
 				Detail: "the kernel does not apply custom paths (mesh_paths), so it runs this network on default routing; update it",
 			})
 		}
-		// A legacy network kept from the node's local configuration.
-		if keptIDs[network.ID] && !hasAlert(entry.Alerts, panel.MeshAlertLegacyNetworkUnmanaged) {
-			entry.Alerts = append(entry.Alerts, panel.MeshAlert{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyDetailKept})
+		// A legacy network kept from the node's local configuration; or the
+		// local configuration cannot be used, which goes on every panel
+		// network.
+		if !hasAlert(entry.Alerts, panel.MeshAlertLegacyNetworkUnmanaged) {
+			switch {
+			case keptIDs[network.ID] && !notGiven:
+				entry.Alerts = append(entry.Alerts, panel.MeshAlert{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyKeptDetail(network.Name)})
+			case legacyAlert != "":
+				entry.Alerts = append(entry.Alerts, panel.MeshAlert{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyAlert})
+			}
 		}
 		if residue[network.ID] && !hasAlert(entry.Alerts, panel.MeshAlertExternalBridgeDowngradeResidue) {
 			entry.Alerts = append(entry.Alerts, panel.MeshAlert{
@@ -441,6 +498,9 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 		}
 		entry.StaticKey = keys[network.Name]
 		status.Networks = append(status.Networks, entry)
+	}
+	if running != nil {
+		c.finishReplaced(running)
 	}
 	return status, state.RegionRequests, true
 }
@@ -671,43 +731,7 @@ func writeBridged(path string, bridged map[string]bool) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(path, ".bridged-*.json", data)
-}
-
-// writeAtomic writes data to path whole or not at all: a 0600 temporary
-// file in a 0700 directory, synced, renamed over path, then the directory
-// synced. pattern names the temporary file.
-func writeAtomic(path, pattern string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, pattern)
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	defer os.Remove(name) // #nosec G104 -- gone after the rename.
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(name, path); err != nil {
-		return err
-	}
-	d, err := os.Open(dir) // #nosec G304 -- the Agent's own state directory.
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return mesh.WriteAtomic(path, ".bridged-*.json", data)
 }
 
 // hasPaths tells whether routing is an object whose paths is a non-empty

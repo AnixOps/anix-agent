@@ -36,6 +36,11 @@ type fakeMesh struct {
 	keys       map[string]string
 	failures   map[string]*panel.MeshFailure
 	statusErr  error
+	// applyErr is what ApplyMesh answers, nothing applied.
+	applyErr error
+	// refuseKept is what ApplyMesh answers to a list with a kept (layered)
+	// network, nothing applied.
+	refuseKept error
 	// bridges are the networks' externalBridge (by id), raw.
 	bridges map[string]json.RawMessage
 	// alerts are the networks' kernel alerts (by id); nodeAlerts the
@@ -65,6 +70,14 @@ func (f *fakeMesh) SetMeshRegion(region json.RawMessage) { f.region = region }
 func (f *fakeMesh) ApplyMesh(networks []panel.MeshNetwork) error {
 	if len(networks) > 0 && !f.supported {
 		return vCore.ErrMeshUnsupported
+	}
+	if f.applyErr != nil {
+		return f.applyErr
+	}
+	for _, network := range networks {
+		if network.Layered != nil && f.refuseKept != nil {
+			return f.refuseKept
+		}
 	}
 	f.applied = append(f.applied, networks)
 	return nil
@@ -127,7 +140,9 @@ func testMeshComponent(t *testing.T, kernel *fakeMesh, active map[string]bool) *
 		// No local installer configuration unless a test writes one.
 		legacySource: filepath.Join(t.TempDir(), "mesh.json"),
 		legacyPath:   filepath.Join(t.TempDir(), "legacy-kept.json"),
-		wake:         make(chan struct{}, 1),
+		// No standalone installer unless a test creates one of its files.
+		installerFiles: []string{filepath.Join(t.TempDir(), "installer")},
+		wake:           make(chan struct{}, 1),
 	}
 }
 

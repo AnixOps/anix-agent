@@ -64,6 +64,11 @@ type MeshNetwork struct {
 	// only to a kernel that takes it, which then holds back its region
 	// change suggestion while the request is pending.
 	RegionRequest json.RawMessage `json:"region_request,omitempty"`
+	// Layered is a network kept from the node's local configuration: the
+	// kernel's layered configuration, sent as it is under the tag of ID.
+	// It never comes from the panel, and the flat fields above are then
+	// not used but Kind, Name and ID.
+	Layered json.RawMessage `json:"-"`
 }
 
 // MeshTakeover names the existing mesh program on the node: its system
@@ -298,8 +303,9 @@ const (
 	MeshAlertPathsUnsupported = "paths_unsupported"
 	// MeshAlertLegacyNetworkUnmanaged: the network is a legacy one the
 	// Agent kept from the node's local configuration because the panel does
-	// not deliver it; also raised on every network while that local
-	// configuration cannot be read.
+	// not deliver it; also raised on a panel network that clashes with it
+	// (same name or id, which is then not applied), and on every panel
+	// network while that local configuration cannot be used.
 	MeshAlertLegacyNetworkUnmanaged = "legacy_network_unmanaged"
 )
 

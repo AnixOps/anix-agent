@@ -233,11 +233,27 @@ type meshSections struct {
 // would run it open to any node, or one of an unknown kind) is left out
 // here too, so a restarted, older kernel never gets it on replay; the
 // key list is dropped only from legacy networks, where it only names the
-// members' implementation.
+// members' implementation. A network with Layered goes as it is, with its
+// tag, and none of the above applies to its sections.
 func meshBody(networks []panel.MeshNetwork, take meshSections) map[string]any {
 	out := make([]map[string]any, 0, len(networks))
 	for _, n := range networks {
 		if code, _ := n.MeshHold(take.nativeKeys); code != "" {
+			continue
+		}
+		// A network kept from the node's local configuration goes as it
+		// is, under its tag.
+		if n.Layered != nil {
+			var config map[string]json.RawMessage
+			if json.Unmarshal(n.Layered, &config) != nil || config == nil {
+				continue
+			}
+			layered := make(map[string]any, len(config)+2)
+			for key, value := range config {
+				layered[key] = value
+			}
+			layered["tag"], layered["type"] = meshTagPrefix+n.ID, "mesh"
+			out = append(out, layered)
 			continue
 		}
 		network := map[string]any{"name": n.Name, "secret": n.Secret, "secure_mode": n.SecureMode}
