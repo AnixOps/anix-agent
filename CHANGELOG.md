@@ -4,6 +4,15 @@
 
 ### Added
 
+- Agent identity: an Agent that was offline longer than its certificate's
+  lifetime renews itself with the expired certificate, up to 90 days after it
+  expired, against a Control that supports it (the refusal
+  `agent_cert_expired` of an older Control, or of one past the 90 days, drops
+  the identity as before); otherwise it needs a new enrollment credential as
+  before, and a credential file that is waiting takes precedence. While it
+  renews, the control stream stays down. `anix-agent identity status` shows
+  such an identity as `expired-renewable`, not `valid` or `renewal-due`.
+
 - Network plans: a transport's `Forwarding.private_targets` (the targets of
   routes that allow private targets, from Control) reach the anx-server that
   accepts it as one `--private-target host:port` each, the union over the

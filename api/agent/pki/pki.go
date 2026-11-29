@@ -102,6 +102,16 @@ func (i *Identity) Expired(now time.Time) bool {
 	return i == nil || !now.Before(i.NotAfter)
 }
 
+// ExpiredRenewalGrace is how long after NotAfter Control still renews a
+// certificate (agentpki.ExpiredRenewalGrace); every other call refuses it.
+const ExpiredRenewalGrace = 90 * 24 * time.Hour
+
+// Renewable reports whether the certificate has expired, but not so long ago
+// that Control refuses to renew it.
+func (i *Identity) Renewable(now time.Time) bool {
+	return i.Expired(now) && now.Sub(i.NotAfter) <= ExpiredRenewalGrace
+}
+
 // RenewalDue reports whether the certificate should be renewed.
 func (i *Identity) RenewalDue(now time.Time) bool {
 	return i != nil && !now.Before(i.RenewAfter)

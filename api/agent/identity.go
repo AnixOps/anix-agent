@@ -185,13 +185,26 @@ func (m *identityManager) prepare(ctx context.Context) {
 }
 
 // dropExpiredLocked discards a certificate that expired before it could be
-// renewed, so the Agent enrolls again.
+// renewed, so the Agent enrolls again. One that expired within
+// pki.ExpiredRenewalGrace stays, to be renewed, unless an enrollment
+// credential waits.
 func (m *identityManager) dropExpiredLocked() {
-	if m.current != nil && m.current.Expired(m.now()) {
+	if m.current != nil && m.current.Expired(m.now()) && !m.renewableLocked() {
 		log.WithFields(m.fields()).WithField("not_after", m.current.NotAfter).
 			Warn("Agent certificate expired before it could be renewed; enrolling again")
 		m.discardLocked()
 	}
+}
+
+// renewableLocked reports whether the current certificate is expired but
+// still renewable: within the grace, and no operator-provided enrollment
+// credential that takes precedence.
+func (m *identityManager) renewableLocked() bool {
+	if !m.current.Renewable(m.now()) {
+		return false
+	}
+	credential, _ := m.readCredential()
+	return credential == "" || credentialDigest(credential) == m.refusedCredential
 }
 
 func (m *identityManager) loadLocked() {
@@ -249,13 +262,23 @@ func (m *identityManager) discardLocked() {
 
 // rejected handles Control refusing the certificate identity presented:
 // revoked, expired, or not of this cluster. The identity is dropped and the
-// next session enrolls again.
+// next session enrolls again; except agent_cert_expired of a certificate
+// that is renewable, which is renewed now.
 func (m *identityManager) rejected(identity *pki.Identity, reason, code string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if identity == nil || m.current != identity {
 		return
 	}
+	if code == agentcontrol.ErrorCodeCertExpired && m.renewableLocked() {
+		m.renewAt = m.now()
+		m.signalChanged()
+		return
+	}
+	m.rejectLocked(identity, reason, code)
+}
+
+func (m *identityManager) rejectLocked(identity *pki.Identity, reason, code string) {
 	log.WithFields(m.fields()).WithFields(log.Fields{"serial": identity.Serial, "reason": reason, "error_code": code}).
 		Warn("Control refused the agent certificate; discarding it and enrolling again")
 	m.discardLocked()
@@ -289,7 +312,7 @@ func (m *identityManager) status() IdentityStatus {
 	defer m.mu.Unlock()
 	status := IdentityStatus{Dir: m.store.Dir(), LastError: m.lastError}
 	if m.current != nil {
-		status.Enrolled = true
+		status.Enrolled = !m.current.Expired(m.now())
 		status.SPIFFEID, status.Serial = m.current.SPIFFEID, m.current.Serial
 		status.NotAfter, status.RenewAfter = m.current.NotAfter, m.renewAt
 	} else if m.enroll {
@@ -304,7 +327,9 @@ func (m *identityManager) metrics() map[string]float64 {
 	defer m.mu.Unlock()
 	metrics := map[string]float64{MetricIdentityEnrolled: 0, MetricIdentityWrongNode: float64(m.wrongNodeRefusals)}
 	if m.current != nil {
-		metrics[MetricIdentityEnrolled] = 1
+		if !m.current.Expired(m.now()) {
+			metrics[MetricIdentityEnrolled] = 1
+		}
 		metrics[MetricIdentityExpiresIn] = m.current.NotAfter.Sub(m.now()).Seconds()
 	}
 	return metrics
@@ -630,7 +655,13 @@ func (m *identityManager) renew(ctx context.Context, identity *pki.Identity) {
 	}
 	switch reason, action := certificateRefusal(err); action {
 	case certificateReenroll:
-		m.rejected(identity, reason, refusalCode(err))
+		// Also agent_cert_expired of an expired certificate: an older
+		// Control, or past its grace.
+		m.mu.Lock()
+		if m.current == identity {
+			m.rejectLocked(identity, reason, refusalCode(err))
+		}
+		m.mu.Unlock()
 		return
 	case certificateWrongNode:
 		m.wrongNode(err)

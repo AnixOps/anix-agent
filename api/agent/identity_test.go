@@ -291,6 +291,97 @@ func TestIdentityRevokedCertificateRefusedAtRenewal(t *testing.T) {
 	assert.NotEqual(t, identity.Serial, renewed.Serial)
 }
 
+// expiredIdentity enrolls an Agent whose certificate lives one second and
+// waits until it has expired.
+func expiredIdentity(t *testing.T, fake *fakeControl, credentialWaiting bool) (*Client, *IdentityConfig) {
+	t.Helper()
+	fake.setLifetime(time.Second)
+	config := fake.withCredential(t, t.TempDir(), "anixagt_first")
+	client := fake.client(t, config)
+	client.identity.prepare(client.ctx)
+	identity := client.identity.certificate()
+	require.NotNil(t, identity)
+	fake.setLifetime(time.Hour)
+	time.Sleep(time.Until(identity.NotAfter) + 50*time.Millisecond)
+	if credentialWaiting {
+		fake.writeCredential(t, config.EnrollCredentialFile, "anixagt_second")
+	}
+	return client, config
+}
+
+func TestIdentityRenewsAnExpiredCertificateWithinTheGrace(t *testing.T) {
+	shortenIdentityRetries(t)
+	fake := newFakeControl(t, fakeModeRequired, true)
+	fake.setRenewExpired(true)
+	client, _ := expiredIdentity(t, fake, false)
+
+	client.identity.prepare(client.ctx)
+	assert.Nil(t, client.identity.certificate(), "an expired certificate is not presented")
+	status := client.identity.status()
+	assert.False(t, status.Enrolled)
+	assert.NotEmpty(t, status.Serial, "the expired identity is kept")
+
+	client.identity.mu.Lock()
+	expired := client.identity.current
+	client.identity.mu.Unlock()
+	client.identity.renew(client.ctx, expired)
+	renewed := client.identity.certificate()
+	require.NotNil(t, renewed)
+	assert.NotEqual(t, expired.Serial, renewed.Serial)
+	enrolls, renews, _, _ := fake.records()
+	assert.Len(t, enrolls, 1, "renewed, not enrolled again")
+	require.Len(t, renews, 1)
+	assert.Equal(t, codes.OK, renews[0].err)
+}
+
+func TestIdentityExpiredCertificateRefusedAtRenewalEnrollsAgain(t *testing.T) {
+	shortenIdentityRetries(t)
+	fake := newFakeControl(t, fakeModeRequired, true) // as an older Control
+	client, config := expiredIdentity(t, fake, false)
+
+	client.identity.prepare(client.ctx)
+	client.identity.mu.Lock()
+	expired := client.identity.current
+	client.identity.mu.Unlock()
+	require.NotNil(t, expired)
+	client.identity.renew(client.ctx, expired)
+	assert.Empty(t, client.identity.status().Serial, "agent_cert_expired at renewal drops the identity")
+
+	fake.writeCredential(t, config.EnrollCredentialFile, "anixagt_second")
+	client.identity.prepare(client.ctx)
+	assert.NotNil(t, client.identity.certificate())
+}
+
+func TestIdentityExpiredCertificateIsDroppedForACredentialOrPastTheGrace(t *testing.T) {
+	shortenIdentityRetries(t)
+	fake := newFakeControl(t, fakeModeRequired, true)
+	fake.setRenewExpired(true)
+	client, _ := expiredIdentity(t, fake, true)
+	client.identity.prepare(client.ctx)
+	enrolls, _, _, _ := fake.records()
+	assert.Len(t, enrolls, 2, "an enrollment credential takes precedence over renewal")
+	assert.NotNil(t, client.identity.certificate())
+
+	client, _ = expiredIdentity(t, fake, false)
+	client.identity.now = func() time.Time { return time.Now().Add(pki.ExpiredRenewalGrace + time.Hour) }
+	client.identity.prepare(client.ctx)
+	assert.Empty(t, client.identity.status().Serial, "past the grace the identity is dropped")
+}
+
+func TestIdentityExpiredRefusalOfARenewableCertificateRenewsNow(t *testing.T) {
+	shortenIdentityRetries(t)
+	fake := newFakeControl(t, fakeModeRequired, true)
+	client, _ := expiredIdentity(t, fake, false)
+	client.identity.mu.Lock()
+	expired := client.identity.current
+	client.identity.mu.Unlock()
+
+	client.identity.rejected(expired, "expired", agentcontrol.ErrorCodeCertExpired)
+	assert.NotEmpty(t, client.identity.status().Serial, "agent_cert_expired within the grace keeps the identity")
+	client.identity.rejected(expired, "revoked", agentcontrol.ErrorCodeCertRevoked)
+	assert.Empty(t, client.identity.status().Serial)
+}
+
 func TestIdentityWaitsWhenControlHasNoEnrollment(t *testing.T) {
 	shortenIdentityRetries(t)
 	enrollUnsupportedRetry = time.Hour
