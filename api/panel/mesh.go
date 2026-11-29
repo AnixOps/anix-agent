@@ -194,7 +194,10 @@ type MeshStatus struct {
 // MeshNetworkStatus is one network as the core runs it. The core answers
 // it with Tag; the report carries ID.
 type MeshNetworkStatus struct {
-	ID                     string           `json:"id,omitempty"`
+	ID string `json:"id,omitempty"`
+	// Name is set only on a network the Agent kept from the node's local
+	// configuration: the legacy network's name, never the secret.
+	Name                   string           `json:"name,omitempty"`
 	Tag                    string           `json:"tag,omitempty"`
 	Running                bool             `json:"running"`
 	Error                  string           `json:"error,omitempty"`
@@ -315,7 +318,20 @@ type MeshAlert struct {
 	Address string `json:"address,omitempty"`
 	Peer    string `json:"peer,omitempty"`
 	Detail  string `json:"detail,omitempty"`
+	// Reason is a machine-readable sub-code; set only for
+	// legacy_network_unmanaged (the MeshLegacyReason constants).
+	Reason string `json:"reason,omitempty"`
 }
+
+// Reasons of a legacy_network_unmanaged alert.
+const (
+	MeshLegacyReasonConfigPermission = "config_permission"
+	MeshLegacyReasonConfigInvalid    = "config_invalid"
+	MeshLegacyReasonConfigIO         = "config_io"
+	MeshLegacyReasonNameTaken        = "name_taken"
+	MeshLegacyReasonKept             = "kept"
+	MeshLegacyReasonKernelRefused    = "kernel_refused"
+)
 
 // MeshTakeoverResult says what the takeover found and stopped.
 type MeshTakeoverResult struct {

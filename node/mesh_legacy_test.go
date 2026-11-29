@@ -71,6 +71,15 @@ func networkIDs(networks []panel.MeshNetwork) []string {
 	return ids
 }
 
+func alertReason(entry panel.MeshNetworkStatus, code string) string {
+	for _, alert := range entry.Alerts {
+		if alert.Code == code {
+			return alert.Reason
+		}
+	}
+	return ""
+}
+
 func alertDetail(entry panel.MeshNetworkStatus, code string) (string, bool) {
 	for _, alert := range entry.Alerts {
 		if alert.Code == code {
@@ -135,9 +144,30 @@ func TestMeshLegacyKeptFromTheRealFormat(t *testing.T) {
 	if !ok || detail != "kept from the local installer configuration: legacy network office is not delivered by the panel" {
 		t.Fatalf("alerts = %+v", status.Networks[1].Alerts)
 	}
+	if reason := alertReason(status.Networks[1], panel.MeshAlertLegacyNetworkUnmanaged); reason != panel.MeshLegacyReasonKept {
+		t.Fatalf("reason = %q", reason)
+	}
+	if status.Networks[1].Name != "office" || status.Networks[0].Name != "" {
+		t.Fatalf("names = %q, %q", status.Networks[0].Name, status.Networks[1].Name)
+	}
 	payload, err := json.Marshal(status)
 	if err != nil || strings.Contains(string(payload), "legacy-secret-value") {
 		t.Fatalf("status leaks the secret: %s, %v", payload, err)
+	}
+	// The kept entry marshals its name and the alert its reason; a panel
+	// entry has no name.
+	var decoded struct {
+		Networks []struct {
+			Name   string `json:"name"`
+			Alerts []struct {
+				Reason string `json:"reason"`
+			} `json:"alerts"`
+		} `json:"networks"`
+	}
+	if err := json.Unmarshal(payload, &decoded); err != nil || len(decoded.Networks) != 2 ||
+		decoded.Networks[1].Name != "office" || len(decoded.Networks[1].Alerts) != 1 || decoded.Networks[1].Alerts[0].Reason != "kept" ||
+		decoded.Networks[0].Name != "" || strings.Count(string(payload), `"name"`) != 1 {
+		t.Fatalf("json = %s, %v", payload, err)
 	}
 }
 
@@ -230,6 +260,9 @@ func TestMeshLegacyPanelManagedOfTheSameNameIsNotApplied(t *testing.T) {
 			detail != "a local legacy network has this name; the panel's network is not applied" {
 			t.Fatalf("kind %q: panel entry = %+v", kind, panelEntry)
 		}
+		if reason := alertReason(panelEntry, panel.MeshAlertLegacyNetworkUnmanaged); reason != panel.MeshLegacyReasonNameTaken || panelEntry.Name != "" {
+			t.Fatalf("kind %q: reason = %q, name = %q", kind, reason, panelEntry.Name)
+		}
 		if items := legacyRecordItems(t, c); len(items) != 1 {
 			t.Fatalf("kind %q: record = %+v", kind, items)
 		}
@@ -299,6 +332,9 @@ func TestMeshLegacyKernelRefusingTheKeptNetworkStillRunsThePanels(t *testing.T) 
 	if !ok || detail != "the kernel refused the kept local legacy network; it is not applied" || status.Networks[1].Error != "" {
 		t.Fatalf("kept entry = %+v", status.Networks[1])
 	}
+	if reason := alertReason(status.Networks[1], panel.MeshAlertLegacyNetworkUnmanaged); reason != panel.MeshLegacyReasonKernelRefused || status.Networks[1].Name != "office" || status.Networks[0].Name != "" {
+		t.Fatalf("kept entry reason/name = %q, %q", reason, status.Networks[1].Name)
+	}
 	if items := legacyRecordItems(t, c); len(items) != 1 {
 		t.Fatalf("record = %+v", items)
 	}
@@ -352,15 +388,16 @@ func TestMeshLegacyUnusableSourceDoesNotHoldTheMesh(t *testing.T) {
 		source string
 		keep   func(source, record string, used map[string]bool) error
 		detail string
+		reason string
 	}{
 		{"permission", "", func(string, string, map[string]bool) error {
 			return fmt.Errorf("open: %w", mesh.ErrLegacyPermission)
-		}, "the local legacy configuration cannot be read by the Agent; run anix-agent mesh takeover as root"},
-		{"invalid", `{not json`, nil, "the local legacy configuration is invalid; the legacy network is not kept"},
+		}, "the local legacy configuration cannot be read by the Agent; run anix-agent mesh takeover as root", panel.MeshLegacyReasonConfigPermission},
+		{"invalid", `{not json`, nil, "the local legacy configuration is invalid; the legacy network is not kept", panel.MeshLegacyReasonConfigInvalid},
 		{"missing secret", strings.Replace(legacySourceJSON, `"secret":"legacy-secret-value",`, ``, 1), nil,
-			"the local legacy configuration is invalid; the legacy network is not kept"},
+			"the local legacy configuration is invalid; the legacy network is not kept", panel.MeshLegacyReasonConfigInvalid},
 		{"io", "", func(string, string, map[string]bool) error { return errors.New("input/output error") },
-			"the local legacy configuration could not be read; retrying"},
+			"the local legacy configuration could not be read; retrying", panel.MeshLegacyReasonConfigIO},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -385,6 +422,9 @@ func TestMeshLegacyUnusableSourceDoesNotHoldTheMesh(t *testing.T) {
 			}
 			if detail, found := alertDetail(status.Networks[0], panel.MeshAlertLegacyNetworkUnmanaged); !found || detail != tc.detail {
 				t.Fatalf("alerts = %+v", status.Networks[0].Alerts)
+			}
+			if reason := alertReason(status.Networks[0], panel.MeshAlertLegacyNetworkUnmanaged); reason != tc.reason || status.Networks[0].Name != "" {
+				t.Fatalf("reason = %q, name = %q", reason, status.Networks[0].Name)
 			}
 			if c.legacyWarned == "" {
 				t.Fatal("the error was not logged")

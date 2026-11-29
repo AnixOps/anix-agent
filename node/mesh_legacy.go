@@ -45,16 +45,16 @@ func legacyKeptDetail(name string) string {
 	return "kept from the local installer configuration: legacy network " + name + " is not delivered by the panel"
 }
 
-// legacyErrorDetail is the alert detail for why the local configuration
-// cannot be used.
-func legacyErrorDetail(err error) string {
+// legacyErrorDetail is the alert detail and reason for why the local
+// configuration cannot be used.
+func legacyErrorDetail(err error) (detail, reason string) {
 	switch {
 	case errors.Is(err, mesh.ErrLegacyPermission), errors.Is(err, fs.ErrPermission):
-		return legacyDetailPermission
+		return legacyDetailPermission, panel.MeshLegacyReasonConfigPermission
 	case errors.Is(err, mesh.ErrLegacyInvalid):
-		return legacyDetailInvalid
+		return legacyDetailInvalid, panel.MeshLegacyReasonConfigInvalid
 	}
-	return legacyDetailIO
+	return legacyDetailIO, panel.MeshLegacyReasonConfigIO
 }
 
 // legacyPlan is what mergeLegacy decided.
@@ -75,6 +75,8 @@ type legacyPlan struct {
 	// alert is the detail raised on every panel network while the local
 	// configuration cannot be used; empty for none.
 	alert string
+	// alertReason is the reason code of that alert.
+	alertReason string
 }
 
 func (c *meshComponent) legacySourceFile() string {
@@ -106,7 +108,7 @@ func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) legacyPla
 	}
 	items, err := c.loadKept(panelNetworks)
 	if err != nil {
-		plan.alert = legacyErrorDetail(err)
+		plan.alert, plan.alertReason = legacyErrorDetail(err)
 		if text := err.Error(); text != c.legacyWarned {
 			c.legacyWarned = text
 			c.logger().WithError(err).Warn("The local legacy network is not kept: the local configuration cannot be used")

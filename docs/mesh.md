@@ -117,7 +117,7 @@ Agent 把它转成同码的告警上报，不上报 `failure` 本身。
 ```
 
 Agent 自己给出的告警码：`unsupported`（内核没有组网）、`takeover_pending`（现有组网程序仍在运行，网络暂缓启动）、
-`native_keys_unsupported`（内核不认识 `native_keys`，`managed` 网络暂不下发）、`invalid_kind`（网络 `kind` 未知，暂不下发）、`external_bridge_unsupported`（内核未列出 `mesh_external_bridge`，网络照常运行但不带 `external_bridge`）、`external_bridge_downgrade_residue`（仅 Linux。列出 `mesh_external_bridge` 的内核曾报告本节点在该网络上已应用桥接（`externalBridge` 为对象），而现在的内核没有这项能力，不会清除新内核留下的桥接规则。带这个告警的网络不再报 `external_bridge_unsupported`，也不报 `"externalBridge": null`，而是不带该键（表示未知），面板因此继续保留为桥接所做的保留。请先清除规则，或在降级前让新内核正常退出，然后删除 `/var/lib/anixops-agent/mesh/bridged.json`（Agent 自己的状态目录）。具备这项能力的内核对该网络报告 `null` 后，告警自动消失）。`paths_unsupported`（内核未列出 `mesh_paths`，网络照常运行但不应用自定义路径，`routing.paths` 下发为 `[]`）。`legacy_network_unmanaged`（仅 Linux。该网络是 Agent 从本机独立安装器配置里保留下来的旧网，面板没有下发；或面板网络与保留的旧网同名、同 `id`，面板项不下发；本机配置不可用时，所有面板网络都带这个告警，`detail` 按原因固定。见「保留本机旧网」）。内核暂缓网络的原因（如 `native_keys_pending`）也作为告警上报。内核在任一网络上报告 `external_bridge_lock_held`（同一主机上另有进程持有桥接锁，可能是卡住的旧实例，其规则仍在生效）时，所有网络都不报 `"externalBridge": null`，也不加 `external_bridge_unsupported`，而是不带该键，表示未知。
+`native_keys_unsupported`（内核不认识 `native_keys`，`managed` 网络暂不下发）、`invalid_kind`（网络 `kind` 未知，暂不下发）、`external_bridge_unsupported`（内核未列出 `mesh_external_bridge`，网络照常运行但不带 `external_bridge`）、`external_bridge_downgrade_residue`（仅 Linux。列出 `mesh_external_bridge` 的内核曾报告本节点在该网络上已应用桥接（`externalBridge` 为对象），而现在的内核没有这项能力，不会清除新内核留下的桥接规则。带这个告警的网络不再报 `external_bridge_unsupported`，也不报 `"externalBridge": null`，而是不带该键（表示未知），面板因此继续保留为桥接所做的保留。请先清除规则，或在降级前让新内核正常退出，然后删除 `/var/lib/anixops-agent/mesh/bridged.json`（Agent 自己的状态目录）。具备这项能力的内核对该网络报告 `null` 后，告警自动消失）。`paths_unsupported`（内核未列出 `mesh_paths`，网络照常运行但不应用自定义路径，`routing.paths` 下发为 `[]`）。`legacy_network_unmanaged`（仅 Linux。该网络是 Agent 从本机独立安装器配置里保留下来的旧网，面板没有下发；或面板网络与保留的旧网同名、同 `id`，面板项不下发；本机配置不可用时，所有面板网络都带这个告警，`detail` 按原因固定，`reason` 为 `config_permission`、`config_invalid`、`config_io`、`name_taken`、`kept` 或 `kernel_refused`，保留项的 `networks[].name` 为旧网名称。见「保留本机旧网」）。内核暂缓网络的原因（如 `native_keys_pending`）也作为告警上报。内核在任一网络上报告 `external_bridge_lock_held`（同一主机上另有进程持有桥接锁，可能是卡住的旧实例，其规则仍在生效）时，所有网络都不报 `"externalBridge": null`，也不加 `external_bridge_unsupported`，而是不带该键，表示未知。
 
 - 运行外部网络桥接的网络带 `externalBridge`（`{allowDigest, routesDigest, allowCount, appliedAt}`）：内核 `GET /v1/mesh` 中该网络
   已生效桥接配置的摘要，Agent 原样转述，不改写、不校验；面板对自己下发的名单按同一算法计算，相等即视为已应用。三种状态：摘要；
@@ -198,6 +198,9 @@ Agent 以非特权用户运行，所以只负责检测，停止与恢复由 root
    `legacy_network_unmanaged`，`detail` 为 `the kernel refused the kept local legacy network; it is not applied`，并每分钟重试一次（修好记录后自动带上保留项）；
    同名的面板项（原本因保留项而不下发）此时随面板网络一起重新下发，不再带同名告警。同一状态的降级警告日志只记一次，状态变化才再记。
    第二次也失败时，状态里的错误是固定文案 `the kernel refused the mesh configuration; see the Agent log`。
+9. 告警 `legacy_network_unmanaged` 的 `alerts[].reason` 是机器可读的子代码（只有这个告警带 `reason`，其他告警没有）：
+   `config_permission`（权限不足）、`config_invalid`（格式或内容无效）、`config_io`（其他读取错误）、`name_taken`（同名保留项使面板项不下发）、
+   `kept`（保留项本身）、`kernel_refused`（内核拒绝保留项）。保留项在 `networks[]` 里另带 `name`（旧网名称，不含密钥）；面板网络没有 `name`，内核自己给出的 `name` 也不会上报。
 9. 安装器（`anixops-mesh.service`，进程 `anixops-mesh`）已安装时（`/etc/systemd/system/anixops-mesh.service` 或 `/etc/init.d/anixops-mesh` 存在），
    它的服务和进程自动并入接管名单：Agent 不论面板是否配置 `takeover` 都会检测它，仍在运行时按 `takeover_pending` 暂不下发，不会与它同时占用同一地址；
    `anix-agent mesh takeover` 也会自动停掉它并在输出中说明。停止仍只由 root 执行。

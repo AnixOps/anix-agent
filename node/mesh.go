@@ -85,6 +85,8 @@ type meshComponent struct {
 	dropped     map[string]string
 	replaced    map[string]string
 	legacyAlert string
+	// legacyAlertReason is the reason code of legacyAlert.
+	legacyAlertReason string
 	// keptRefused: the kernel refused the list with the kept networks and
 	// runs the panel's alone.
 	keptRefused bool
@@ -317,7 +319,7 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 	}
 	c.mu.Lock()
 	c.member, c.err, c.took, c.held = member, err, took, held
-	c.merged, c.keptIDs, c.dropped, c.replaced, c.legacyAlert, c.keptRefused = merged, plan.keptIDs, plan.dropped, plan.replaced, plan.alert, keptRefused
+	c.merged, c.keptIDs, c.dropped, c.replaced, c.legacyAlert, c.legacyAlertReason, c.keptRefused = merged, plan.keptIDs, plan.dropped, plan.replaced, plan.alert, plan.alertReason, keptRefused
 	c.mu.Unlock()
 	if err == nil && len(networks) > 0 {
 		c.logger().WithField("networks", len(networks)).Info("Applied the mesh networks")
@@ -353,7 +355,7 @@ func (c *meshComponent) admissible(networks []panel.MeshNetwork) ([]panel.MeshNe
 func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, requests []panel.MeshRegionRequest, ok bool) {
 	c.mu.Lock()
 	member, applyErr, took, held := c.member, c.err, c.took, c.held
-	networks, keptIDs, dropped, legacyAlert, keptRefused := c.merged, c.keptIDs, c.dropped, c.legacyAlert, c.keptRefused
+	networks, keptIDs, dropped, legacyAlert, legacyReason, keptRefused := c.merged, c.keptIDs, c.dropped, c.legacyAlert, c.legacyAlertReason, c.keptRefused
 	c.mu.Unlock()
 	status = panel.MeshStatus{Networks: []panel.MeshNetworkStatus{}, Takeover: took}
 	if member == nil {
@@ -442,9 +444,9 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 			entry = panel.MeshNetworkStatus{ID: network.ID, Peers: []panel.MeshPeerStatus{}}
 			switch {
 			case notGiven:
-				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: dropped[network.ID]}}
+				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: dropped[network.ID], Reason: panel.MeshLegacyReasonNameTaken}}
 			case keptRefused && keptIDs[network.ID]:
-				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyDetailRefused}}
+				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyDetailRefused, Reason: panel.MeshLegacyReasonKernelRefused}}
 			case applyErr == nil && held[network.ID]:
 				code, detail := network.MeshHold(false)
 				entry.Alerts = []panel.MeshAlert{{Code: code, Detail: detail}}
@@ -465,6 +467,11 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 		}
 		if entry.Peers == nil {
 			entry.Peers = []panel.MeshPeerStatus{}
+		}
+		// Only a kept network carries its name; the kernel's own is dropped.
+		entry.Name = ""
+		if keptIDs[network.ID] && !notGiven {
+			entry.Name = network.Name
 		}
 		// Why the kernel holds the network (native_keys_pending, ...)
 		// goes as an alert.
@@ -495,9 +502,9 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 		if !hasAlert(entry.Alerts, panel.MeshAlertLegacyNetworkUnmanaged) {
 			switch {
 			case keptIDs[network.ID] && !notGiven:
-				entry.Alerts = append(entry.Alerts, panel.MeshAlert{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyKeptDetail(network.Name)})
+				entry.Alerts = append(entry.Alerts, panel.MeshAlert{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyKeptDetail(network.Name), Reason: panel.MeshLegacyReasonKept})
 			case legacyAlert != "":
-				entry.Alerts = append(entry.Alerts, panel.MeshAlert{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyAlert})
+				entry.Alerts = append(entry.Alerts, panel.MeshAlert{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyAlert, Reason: legacyReason})
 			}
 		}
 		if residue[network.ID] && !hasAlert(entry.Alerts, panel.MeshAlertExternalBridgeDowngradeResidue) {

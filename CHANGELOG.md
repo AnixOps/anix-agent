@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- Mesh: the `legacy_network_unmanaged` alert carries a machine-readable
+  `reason` (`config_permission`, `config_invalid`, `config_io`, `name_taken`,
+  `kept`, `kernel_refused`), and a network kept from the node's local
+  configuration reports its `name` (never the secret).
+
 ### Fixed
 
 - Mesh: keeping the local legacy network of an installer-managed node now
