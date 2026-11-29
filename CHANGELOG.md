@@ -46,6 +46,14 @@
 
 ### Fixed
 
+- Intranet mesh, external network bridge: the kernel alert
+  `external_bridge_cleanup_failed` (its start-up cleanup of the bridge
+  failed, and it stops listing `mesh_external_bridge`) is now treated
+  exactly like `external_bridge_lock_held`, at node level or on any
+  network. No network reports `"externalBridge": null` or
+  `external_bridge_unsupported`, and the key is left out (unknown), so
+  Control keeps its address reservations while leftover rules may still
+  apply. A `null` the kernel reports itself is dropped too.
 - Mesh: on Linux the Agent now always reports `mesh.status` with `platform`
   and `features` (`mesh_legacy_keep`), also for a node with no `mesh`
   member or no networks, so the panel, which waits for the feature before

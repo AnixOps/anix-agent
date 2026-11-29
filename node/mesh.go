@@ -454,18 +454,20 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 	if readErr == nil && c.core.MeshSupported() {
 		residue = c.trackBridges(networks, state.Networks, c.core.MeshExternalBridgeSupported())
 	}
-	// lockHeld: the kernel reports external_bridge_lock_held, so another
+	// lockHeld: the kernel reports external_bridge_lock_held (another
 	// process on the host holds the bridge lock; it may be a hung older
-	// instance whose rules still apply (§15.12 item 9). No network's
-	// bridge state is known then: externalBridge stays out, never null,
-	// and external_bridge_unsupported is not raised.
+	// instance whose rules still apply) or external_bridge_cleanup_failed
+	// (its start-up cleanup failed, so earlier rules may still apply); see
+	// bridgeUndecidable. Either way (§15.12 items 8 and 9) no network's
+	// bridge state is known: externalBridge stays out, never null, and
+	// external_bridge_unsupported is not raised.
 	// The kernel gives it in every network's alerts and in its node-level
 	// alerts, which show while it runs no network.
 	lockHeld := false
 	if readErr == nil {
-		lockHeld = hasAlert(state.Alerts, panel.MeshAlertExternalBridgeLockHeld)
+		lockHeld = bridgeUndecidable(state.Alerts)
 		for _, network := range state.Networks {
-			if hasAlert(network.Alerts, panel.MeshAlertExternalBridgeLockHeld) {
+			if bridgeUndecidable(network.Alerts) {
 				lockHeld = true
 				break
 			}
@@ -705,6 +707,15 @@ func (c *meshComponent) send(send func(*agentv1pb.PackageReport) error, kind, ve
 }
 
 // hasAlert tells whether alerts has one of code.
+// bridgeUndecidable tells whether alerts hold a code after which the
+// bridge state cannot be told: the bridge lock is held by another process,
+// or the kernel's start-up cleanup failed. Both leave rules that may still
+// apply, so neither may be read as "no bridge".
+func bridgeUndecidable(alerts []panel.MeshAlert) bool {
+	return hasAlert(alerts, panel.MeshAlertExternalBridgeLockHeld) ||
+		hasAlert(alerts, panel.MeshAlertExternalBridgeCleanupFailed)
+}
+
 func hasAlert(alerts []panel.MeshAlert, code string) bool {
 	for _, alert := range alerts {
 		if alert.Code == code {

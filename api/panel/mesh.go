@@ -310,7 +310,7 @@ type MeshPeerStatus struct {
 }
 
 // Mesh alert codes. The core raises the address ones (requirement R29),
-// start_refused (R12), external_bridge_lock_held, and the code of a network it holds back
+// start_refused (R12), external_bridge_lock_held, external_bridge_cleanup_failed, and the code of a network it holds back
 // (failure, such as native_keys_pending); the Agent raises unsupported,
 // takeover_pending, native_keys_unsupported, invalid_kind,
 // external_bridge_unsupported, external_bridge_downgrade_residue,
@@ -338,6 +338,11 @@ const (
 	// not take the host's bridge lock (another process on the host runs
 	// a bridge) and so does not list mesh_external_bridge.
 	MeshAlertExternalBridgeLockHeld = "external_bridge_lock_held"
+	// MeshAlertExternalBridgeCleanupFailed: raised by the kernel, whose
+	// start-up cleanup of the bridge failed, so it does not list
+	// mesh_external_bridge while earlier rules may still apply. The Agent
+	// treats it like MeshAlertExternalBridgeLockHeld.
+	MeshAlertExternalBridgeCleanupFailed = "external_bridge_cleanup_failed"
 	// MeshAlertPathsUnsupported: the kernel does not list mesh_paths, so
 	// the network runs on default routing without its custom paths.
 	MeshAlertPathsUnsupported = "paths_unsupported"
@@ -394,7 +399,7 @@ type MeshState struct {
 	Networks       []MeshNetworkStatus `json:"networks"`
 	RegionRequests []MeshRegionRequest `json:"region_requests,omitempty"`
 	// Alerts are the kernel's node-level alerts (optional): the kernel
-	// repeats external_bridge_lock_held here, so it shows while the kernel
+	// repeats external_bridge_lock_held and external_bridge_cleanup_failed here, so it shows while the kernel
 	// runs no network.
 	Alerts []MeshAlert `json:"alerts,omitempty"`
 	// RegionProbe is region_probe (null or an object), raw.
