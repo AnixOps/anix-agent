@@ -2,10 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main, "maintenance/**"]
+    branches: ["maintenance/**"]
     tags: ["v*"]
   pull_request:
     branches: [main]
+  # The merge queue runs the full checks once per batch; main is not re-run
+  # on push.
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
   schedule:
     # Nightly: a new Go advisory against main shows up without waiting for an
@@ -16,7 +20,8 @@ permissions:
   contents: read
 
 # A newer push to a pull request replaces the run in progress. Every other
-# run (main, tags, the schedule, manual runs) is its own group and finishes.
+# run (merge queue, tags, the schedule, manual runs) is its own group and
+# finishes, so queued batches never cancel each other.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -160,3 +165,13 @@ jobs:
           bash api/anxmgmt/gen.sh
           git diff --exit-code -- api/anxmgmt
           test -z "$(git ls-files --others --exclude-standard -- api/anxmgmt)"
+
+  ci-summary:
+    # The single required check for pull requests and the merge queue.
+    name: CI summary
+    needs: [govulncheck, test]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every job to succeed or be skipped
+        run: echo '${{ toJSON(needs) }}' | jq -e 'all(.[]; .result == "success" or .result == "skipped")'

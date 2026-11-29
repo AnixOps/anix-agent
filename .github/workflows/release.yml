@@ -3,16 +3,17 @@ name: Build and Release
 on:
   workflow_dispatch:
   push:
-    branches: [main]
     tags: ["v*"]
   pull_request:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
 
 # A newer push to a pull request replaces the run in progress; every other run
-# (main, tags, manual runs) is its own group and finishes.
+# (merge queue, tags, manual runs) is its own group and finishes.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
