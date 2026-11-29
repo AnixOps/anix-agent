@@ -51,6 +51,8 @@ const validity = 10 * 365 * 24 * time.Hour
 var (
 	ServerMarker = []byte("--mgmt-tls-cert")
 	NodeMarker   = []byte("mgmt_insecure_public")
+	// PrivateTargetsMarker is in an anx-server that takes --private-target.
+	PrivateTargetsMarker = []byte("--private-target")
 )
 
 // Supports reports whether binary is a release that knows marker (older

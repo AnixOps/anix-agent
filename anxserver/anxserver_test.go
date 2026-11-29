@@ -690,3 +690,40 @@ func TestReverseA2KeyIsACopyThatStays(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, server, reverse)
 }
+
+// The plan's private targets of a transport reach its process as
+// --private-target, the union of its transports' and once each; a changed
+// set restarts the process. An anx-server without the flag gets none.
+func TestManagerPrivateTargets(t *testing.T) {
+	plan := acceptPlan()
+	plan.Forwarding[0].PrivateTargets = []*networkv1.Endpoint{{Address: "192.168.40.70", Port: 25565}, {Address: "fd00::7", Port: 22}}
+	accepts, err := Accepts(plan)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"192.168.40.70:25565", "[fd00::7]:22"}, accepts[0].PrivateTargets)
+	assert.Empty(t, accepts[1].PrivateTargets)
+
+	host := &fakeHost{}
+	m := newManager(t, host)
+	require.NoError(t, m.Apply(accepts[:1]))
+	applied(t, m, "tr-a")
+	assert.NotContains(t, strings.Join(host.last().args, " "), "--private-target", "this anx-server does not take it")
+
+	m.Close()
+	host = &fakeHost{}
+	m = newManager(t, host)
+	m.PrivateTargets = true
+	shared := accepts[1]
+	shared.Sources, shared.QUIC, shared.FakeTCP = accepts[0].Sources, accepts[0].QUIC, accepts[0].FakeTCP
+	shared.PrivateTargets = []string{"192.168.40.70:25565"}
+	require.NoError(t, m.Apply([]Accept{accepts[0], shared}))
+	applied(t, m, "tr-a", "tr-b")
+	assert.Contains(t, strings.Join(host.last().args, " "), "--private-target 192.168.40.70:25565 --private-target [fd00::7]:22")
+	assert.Equal(t, 1, host.started())
+
+	require.NoError(t, m.Apply([]Accept{shared}))
+	require.Eventually(t, func() bool { return host.started() == 2 }, 2*time.Second, 5*time.Millisecond)
+	applied(t, m, "tr-b")
+	args := strings.Join(host.last().args, " ")
+	assert.Contains(t, args, "--private-target 192.168.40.70:25565")
+	assert.NotContains(t, args, "fd00::7")
+}
