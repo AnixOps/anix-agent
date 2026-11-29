@@ -189,6 +189,10 @@ type MeshStatus struct {
 	// RegionProbe is the kernel's region_probe (null or an object), passed
 	// on unchanged; left out when the kernel does not give it.
 	RegionProbe json.RawMessage `json:"region_probe,omitempty"`
+	// Platform is the node's operating system as Go names it (runtime.GOOS:
+	// linux, windows, darwin, ...), so the panel can tell which nodes may
+	// bridge a legacy network.
+	Platform string `json:"platform,omitempty"`
 }
 
 // MeshNetworkStatus is one network as the core runs it. The core answers

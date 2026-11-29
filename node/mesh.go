@@ -34,6 +34,10 @@ import (
 // meshStatusInterval spaces out the status reports.
 var meshStatusInterval = time.Minute
 
+// meshPlatform is the operating system reported in mesh.status; tests
+// override it.
+var meshPlatform = runtime.GOOS
+
 // meshComponent runs the mesh member on the kernel.
 type meshComponent struct {
 	core     vCore.MeshApplier
@@ -357,7 +361,7 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 	member, applyErr, took, held := c.member, c.err, c.took, c.held
 	networks, keptIDs, dropped, legacyAlert, legacyReason, keptRefused := c.merged, c.keptIDs, c.dropped, c.legacyAlert, c.legacyAlertReason, c.keptRefused
 	c.mu.Unlock()
-	status = panel.MeshStatus{Networks: []panel.MeshNetworkStatus{}, Takeover: took}
+	status = panel.MeshStatus{Networks: []panel.MeshNetworkStatus{}, Takeover: took, Platform: meshPlatform}
 	if member == nil {
 		return status, nil, false
 	}

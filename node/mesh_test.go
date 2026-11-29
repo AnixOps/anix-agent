@@ -949,6 +949,22 @@ func TestMeshPassesTheRegionOnAndDropsAnInvalidOne(t *testing.T) {
 	}
 }
 
+func TestMeshStatusCarriesThePlatform(t *testing.T) {
+	old := meshPlatform
+	meshPlatform = "windows"
+	t.Cleanup(func() { meshPlatform = old })
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	if err := c.apply(meshSnapshot(meshMember)); err != nil {
+		t.Fatal(err)
+	}
+	status, _, _ := c.status(context.Background())
+	payload, _ := json.Marshal(status)
+	if !strings.Contains(string(payload), `"platform":"`+meshPlatform+`"`) {
+		t.Fatalf("payload = %s", payload)
+	}
+}
+
 func TestMeshStatusCarriesTheRegionProbe(t *testing.T) {
 	probe := json.RawMessage(`{"measured_at":null,"regions":[]}`)
 	kernel := &fakeMesh{supported: true, regionProbe: true, probe: probe}

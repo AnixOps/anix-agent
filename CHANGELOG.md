@@ -4,6 +4,9 @@
 
 ### Added
 
+- Mesh: `mesh.status` carries a top-level `platform` (the node's operating
+  system as Go names it), so the panel can tell which nodes may bridge a
+  legacy network.
 - Mesh: the `legacy_network_unmanaged` alert carries a machine-readable
   `reason` (`config_permission`, `config_invalid`, `config_io`, `name_taken`,
   `kept`, `kernel_refused`), and a network kept from the node's local
