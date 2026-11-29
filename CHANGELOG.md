@@ -4,6 +4,15 @@
 
 ### Added
 
+- Mesh: a node the standalone installer took over keeps its local legacy
+  network when it is switched to the Agent. Before the first apply the Agent
+  reads `/etc/anixops-mesh/mesh.json` once; a `legacy` network the panel does
+  not deliver by name is recorded in `mesh/legacy-kept.json` (0600, under the
+  Agent's state directory, never sent to the panel), submitted together with
+  the panel's networks and reported with the alert `legacy_network_unmanaged`.
+  A panel network of the same name replaces it. A local configuration that
+  cannot be read holds the mesh back and is retried every minute. Linux only.
+
 - Agent identity: an Agent that was offline longer than its certificate's
   lifetime renews itself with the expired certificate, up to 90 days after it
   expired, against a Control that supports it (the refusal

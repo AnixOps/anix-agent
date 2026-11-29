@@ -117,7 +117,7 @@ Agent 把它转成同码的告警上报，不上报 `failure` 本身。
 ```
 
 Agent 自己给出的告警码：`unsupported`（内核没有组网）、`takeover_pending`（现有组网程序仍在运行，网络暂缓启动）、
-`native_keys_unsupported`（内核不认识 `native_keys`，`managed` 网络暂不下发）、`invalid_kind`（网络 `kind` 未知，暂不下发）、`external_bridge_unsupported`（内核未列出 `mesh_external_bridge`，网络照常运行但不带 `external_bridge`）、`external_bridge_downgrade_residue`（仅 Linux。列出 `mesh_external_bridge` 的内核曾报告本节点在该网络上已应用桥接（`externalBridge` 为对象），而现在的内核没有这项能力，不会清除新内核留下的桥接规则。带这个告警的网络不再报 `external_bridge_unsupported`，也不报 `"externalBridge": null`，而是不带该键（表示未知），面板因此继续保留为桥接所做的保留。请先清除规则，或在降级前让新内核正常退出，然后删除 `/var/lib/anixops-agent/mesh/bridged.json`（Agent 自己的状态目录）。具备这项能力的内核对该网络报告 `null` 后，告警自动消失）。`paths_unsupported`（内核未列出 `mesh_paths`，网络照常运行但不应用自定义路径，`routing.paths` 下发为 `[]`）。内核暂缓网络的原因（如 `native_keys_pending`）也作为告警上报。内核在任一网络上报告 `external_bridge_lock_held`（同一主机上另有进程持有桥接锁，可能是卡住的旧实例，其规则仍在生效）时，所有网络都不报 `"externalBridge": null`，也不加 `external_bridge_unsupported`，而是不带该键，表示未知。
+`native_keys_unsupported`（内核不认识 `native_keys`，`managed` 网络暂不下发）、`invalid_kind`（网络 `kind` 未知，暂不下发）、`external_bridge_unsupported`（内核未列出 `mesh_external_bridge`，网络照常运行但不带 `external_bridge`）、`external_bridge_downgrade_residue`（仅 Linux。列出 `mesh_external_bridge` 的内核曾报告本节点在该网络上已应用桥接（`externalBridge` 为对象），而现在的内核没有这项能力，不会清除新内核留下的桥接规则。带这个告警的网络不再报 `external_bridge_unsupported`，也不报 `"externalBridge": null`，而是不带该键（表示未知），面板因此继续保留为桥接所做的保留。请先清除规则，或在降级前让新内核正常退出，然后删除 `/var/lib/anixops-agent/mesh/bridged.json`（Agent 自己的状态目录）。具备这项能力的内核对该网络报告 `null` 后，告警自动消失）。`paths_unsupported`（内核未列出 `mesh_paths`，网络照常运行但不应用自定义路径，`routing.paths` 下发为 `[]`）。`legacy_network_unmanaged`（仅 Linux。该网络是 Agent 从本机独立安装器配置里保留下来的旧网，面板没有下发；本机配置读不出来时，所有网络都带这个告警，`detail` 为 `local configuration unreadable`。见「保留本机旧网」）。内核暂缓网络的原因（如 `native_keys_pending`）也作为告警上报。内核在任一网络上报告 `external_bridge_lock_held`（同一主机上另有进程持有桥接锁，可能是卡住的旧实例，其规则仍在生效）时，所有网络都不报 `"externalBridge": null`，也不加 `external_bridge_unsupported`，而是不带该键，表示未知。
 
 - 运行外部网络桥接的网络带 `externalBridge`（`{allowDigest, routesDigest, allowCount, appliedAt}`）：内核 `GET /v1/mesh` 中该网络
   已生效桥接配置的摘要，Agent 原样转述，不改写、不校验；面板对自己下发的名单按同一算法计算，相等即视为已应用。三种状态：摘要；
@@ -161,6 +161,24 @@ Agent 以非特权用户运行，所以只负责检测，停止与恢复由 root
 
 回滚：先在面板把节点移出组网（成员消失，Agent 停止网络），再以 root 运行 `anix-agent mesh restore`：
 按记录恢复开机自启并启动服务，然后删除记录。手动启动的进程不会自动恢复。
+
+## 保留本机旧网
+
+由我方独立安装器接管过的节点，本机配置里有一个 `kind` 为 `legacy` 的旧网。节点改由 Agent 管理时，Agent 不会默默丢掉它（仅 Linux）：
+
+1. 首次下发之前，Agent 读一次 `/etc/anixops-mesh/mesh.json`（单网络的分层配置，`type` 为 `mesh`，上限 1 MiB）。只有 `network.kind` 明确为 `legacy`
+   的网络被保留，`native_keys` 不取。文件不存在则无事可保留。
+2. 保留的网络记在 `/var/lib/anixops-agent/mesh/legacy-kept.json`（0600，目录 0700）。文件**含网络密钥**，只在本机，不上报面板，也不出现在日志和状态里。
+   这个文件存在即表示本机配置已读过，之后不再读源文件；列表为空时文件也保留，Agent 从不删除它。
+3. 每次下发时，Agent 把面板的网络和记录里面板没有同名（`name`）的网络合并后一起交给内核；保留网络的 `id` 取 `legacy-local`，与面板网络冲突时依次取
+   `legacy-local-2`、`legacy-local-3`……。合并不改动面板成员本身。保留的网络在状态里照常上报，并带告警 `legacy_network_unmanaged`。
+4. 面板之后下发同名网络时，以面板的为准，本机保留项从记录中永久移除，告警消失。
+5. 要让节点有意离开这个旧网：编辑记录文件，删掉对应条目（文件保留，`networks` 为空列表），然后重启 Agent。
+6. 本机配置存在但读不出来（权限、格式错误、超过上限、缺少名称、密钥或地址）时，Agent 不写记录，也不下发网络（只下发面板的会让节点悄悄离开旧网），
+   每个网络上报 `legacy_network_unmanaged`，`detail` 为 `local configuration unreadable`，每分钟重试一次；同一错误只记一次警告日志。
+   记录文件本身损坏时按同样方式处理。
+7. 独立安装器的服务（`anixops-mesh.service`，进程 `anixops-mesh`）要列入面板的接管数据（`takeover`），或由部署工具以 `anix-agent mesh takeover` 停掉；仍在运行时 Agent 按 `takeover_pending` 暂不下发，不会与它同时占用该网络。
+8. 面板没有为节点下发组网成员时，Agent 不读本机配置，也不下发保留的网络；面板成员没有网络时，保留的网络照常下发，但面板不接收这类节点的上报，因此不上报。
 
 ## 后续（不在本版）
 
