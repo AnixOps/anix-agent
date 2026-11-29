@@ -30,6 +30,10 @@
 }
 ```
 
+- `hold`（可选，布尔，缺省 `false`）：面板暂时无法解封某个网络密钥时用它继续下发节点的其余配置，只发给 `features` 含 `mesh_hold` 的 Agent。
+  为 `true` 时 Agent 保持当前运行的网络与保留的本机旧网不变，忽略本次下发的 `networks`、`region` 与 `takeover`：不调用内核的 `ApplyMesh` / `SetMeshRegion`，不做接管检测与旧网合并，
+  也不替换上一次成员（`hold` 结束后的第一个成员与实际在运行的比较：不同则应用，相同则不重复应用，不会移除网络）。没有上一次成员（如 Agent 刚启动）时同样什么都不应用，不会当作「无成员」而下发空列表。
+  `hold` 开始和结束各记一条 Info 日志，期间 `mesh.status` 带 `held: true`。
 - `networks` 每项是一个地区网络，`id` 为地区代码（1–32 位小写字母、数字或 `-`），边界节点可有多项。
 - Agent 只检查 `id`、`name`（成员内不可重复：内核按网络名给出静态公钥）、`secret`、`address` 和 `takeover` 的名字；
   其余字段原样交给内核，由内核校验。
@@ -118,7 +122,9 @@ Agent 把它转成同码的告警上报，不上报 `failure` 本身。
 
 顶层 `platform` 是节点的操作系统，取 Go 的 `runtime.GOOS`（`linux`、`windows`、`darwin` 等），由 Agent 自己填写，内核给出的值不会覆盖它；面板据此判断哪些节点可以桥接旧网。
 
-顶层 `features` 是 Agent 的能力名单（字符串数组，没有能力时省略）；目前只有 `mesh_legacy_keep`（仅 Linux：Agent 保留本机旧网并撤下面板不再下发的旧网，见「保留本机旧网」）。该名单由 Agent 自己填写，等待分配的上报也带它。
+顶层 `features` 是 Agent 的能力名单（字符串数组，没有能力时省略）；目前有 `mesh_legacy_keep`（仅 Linux：Agent 保留本机旧网并撤下面板不再下发的旧网，见「保留本机旧网」）和 `mesh_hold`（所有平台：Agent 认成员的 `hold`）。该名单由 Agent 自己填写，等待分配的上报也带它；`mesh_hold` 在所有上报 `mesh.status` 的平台上都有，`mesh_legacy_keep` 仅在 Agent 保留本机旧网时有。
+
+顶层 `held: true`（为假时省略）表示 Agent 正在执行面板的 `hold`，网络仍按内核的实际状态上报。
 在 Linux 上（`mesh_legacy_keep`），面板要先看到 `platform` 与 `features` 才会下发，所以 Agent 总是上报 `mesh.status`，不论节点有没有成员 `mesh`、成员里有没有网络、内核有没有组网能力、等待分配时有没有延迟数据：
 没有网络时 `networks` 是空列表，也不带区域请求（内核继续保留它们），内核没有组网能力时只报 `platform`、`features` 与空的 `networks`，不声称任何网络。非 Linux 的节点没有成员或没有网络时仍不上报（Control 以 `not_assigned` 拒绝）。
 

@@ -4,6 +4,11 @@
 
 ### Added
 
+- Mesh: the panel may send `"hold": true` in the member `mesh` (only to an
+  Agent that lists `mesh_hold`): the Agent keeps the networks it runs and
+  ignores that delivery's networks, region and takeover, and `mesh.status`
+  carries `held: true` meanwhile. `mesh_hold` is reported in `features` on
+  every platform.
 - Mesh: `mesh.status` carries a top-level `platform` (the node's operating
   system as Go names it), so the panel can tell which nodes may bridge a
   legacy network.

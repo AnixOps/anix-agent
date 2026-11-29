@@ -56,6 +56,9 @@ type meshComponent struct {
 	took *panel.MeshTakeoverResult
 	// held are the networks held back from the kernel (MeshHold), by id.
 	held map[string]bool
+	// hold: the panel's last delivery asked to keep the networks as they
+	// are (panel.Mesh.Hold); member stays the one applied before it.
+	hold bool
 	// bridgedPath records the networks that ran an external bridge on a
 	// kernel that takes external_bridge; empty is defaultBridgedPath.
 	bridgedPath string
@@ -192,7 +195,12 @@ func (c *meshComponent) loop() {
 func (c *meshComponent) retry() {
 	c.mu.Lock()
 	member, err, held, legacyAlert, keptRefused := c.member, c.err, c.held, c.legacyAlert, c.keptRefused
+	onHold := c.hold
 	c.mu.Unlock()
+	// Nothing is reapplied while the panel holds the networks.
+	if onHold {
+		return
+	}
 	// A held network waits for an updated kernel: no reapplying the others
 	// every minute until one of them may go.
 	freed := false
@@ -221,8 +229,31 @@ func (c *meshComponent) apply(snapshot *agentv1pb.ConfigSnapshot) error {
 		c.logger().Warn("Dropped the mesh region: it is not an object or null")
 	}
 	c.mu.Lock()
+	if member != nil && member.Hold {
+		// Keep what runs: no ApplyMesh, no region, no takeover check, no
+		// legacy merge, and c.member stays the one applied before, so the
+		// next real member is compared with what actually runs. With no
+		// previous member nothing is applied either (an empty list would
+		// remove the kernel's networks).
+		started := !c.hold
+		c.hold = true
+		c.mu.Unlock()
+		if started {
+			c.logger().Info("The panel holds the mesh networks: keeping them as they are and ignoring this delivery")
+			c.signal()
+		}
+		return nil
+	}
+	ended := c.hold
+	c.hold = false
+	// A member equal to the one applied before the hold is not applied
+	// again: the kernel still runs it.
 	same := reflect.DeepEqual(member, c.member)
 	c.mu.Unlock()
+	if ended {
+		c.logger().Info("The panel's hold on the mesh networks ended")
+		c.signal()
+	}
 	if same {
 		return nil
 	}
@@ -377,15 +408,22 @@ func (c *meshComponent) admissible(networks []panel.MeshNetwork) ([]panel.MeshNe
 func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, requests []panel.MeshRegionRequest, ok bool) {
 	c.mu.Lock()
 	member, applyErr, took, held := c.member, c.err, c.took, c.held
+	onHold := c.hold
 	networks, keptIDs, dropped, legacyAlert, legacyReason, keptRefused := c.merged, c.keptIDs, c.dropped, c.legacyAlert, c.legacyAlertReason, c.keptRefused
 	droppedReason := c.droppedReason
 	c.mu.Unlock()
 	status = panel.MeshStatus{Networks: []panel.MeshNetworkStatus{}, Takeover: took, Platform: meshPlatform}
+	// mesh_hold is generic, so every platform reports it; mesh_legacy_keep
+	// only where the Agent keeps the local legacy network.
 	if legacyKeeping {
-		status.Features = []string{panel.MeshFeatureLegacyKeep}
+		status.Features = append(status.Features, panel.MeshFeatureLegacyKeep)
 	}
+	status.Features = append(status.Features, panel.MeshFeatureHold)
+	status.Held = onHold
 	if member == nil {
-		return status, nil, legacyKeeping
+		// A held node is assigned (the panel delivered a member), so
+		// Control takes its report on every platform.
+		return status, nil, legacyKeeping || onHold
 	}
 	// Without a panel network Control refuses reports (not_assigned),
 	// so a kept local network alone is not reported either.

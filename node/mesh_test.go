@@ -982,8 +982,8 @@ func TestMeshStatusCarriesTheFeatures(t *testing.T) {
 	}
 	status, _, _ := c.status(context.Background())
 	payload, _ := json.Marshal(status)
-	has := strings.Contains(string(payload), `"features":["mesh_legacy_keep"]`)
-	if has != legacyKeeping {
+	has := strings.Contains(string(payload), `"features":["mesh_legacy_keep","mesh_hold"]`)
+	if has != legacyKeeping || !strings.Contains(string(payload), `"mesh_hold"`) {
 		t.Fatalf("payload = %s", payload)
 	}
 }
@@ -991,8 +991,12 @@ func TestMeshStatusCarriesTheFeatures(t *testing.T) {
 func TestMeshStatusCarriesTheFeaturesWithoutAMember(t *testing.T) {
 	c := testMeshComponent(t, &fakeMesh{supported: true}, nil)
 	status, _, _ := c.status(context.Background())
-	if legacyKeeping && !reflect.DeepEqual(status.Features, []string{"mesh_legacy_keep"}) {
-		t.Fatalf("features = %v", status.Features)
+	want := []string{"mesh_hold"}
+	if legacyKeeping {
+		want = []string{"mesh_legacy_keep", "mesh_hold"}
+	}
+	if !reflect.DeepEqual(status.Features, want) {
+		t.Fatalf("features = %v, want %v", status.Features, want)
 	}
 }
 
@@ -1032,7 +1036,7 @@ func TestMeshReportsFeaturesWithoutAMemberOrNetworks(t *testing.T) {
 			if err := json.Unmarshal(sent[0].GetPayloadJson(), &got); err != nil {
 				t.Fatal(err)
 			}
-			if got.Platform != "linux" || !reflect.DeepEqual(got.Features, []string{panel.MeshFeatureLegacyKeep}) || len(got.Networks) != 0 {
+			if got.Platform != "linux" || !reflect.DeepEqual(got.Features, []string{panel.MeshFeatureLegacyKeep, panel.MeshFeatureHold}) || len(got.Networks) != 0 {
 				t.Fatalf("%s, %s: status = %s", name, member, sent[0].GetPayloadJson())
 			}
 			if !strings.Contains(string(sent[0].GetPayloadJson()), `"networks":[]`) {
@@ -1141,5 +1145,102 @@ func TestMeshSendsAWithdrawalAsItIs(t *testing.T) {
 	}
 	if strings.Join(kernel.done, ",") != "w1,r1" {
 		t.Fatalf("done = %v", kernel.done)
+	}
+}
+
+const meshMemberEU = `,"mesh":{"networks":[{"id":"eu","name":"m","secret":"s2","secure_mode":true,"address":"10.151.0.5/16"}]}`
+
+const meshHoldMember = `,"mesh":{"hold":true,"networks":[],"region":{"current":"apac"},"takeover":{"service_names":["old.service"]}}`
+
+func TestMeshHoldKeepsTheRunningNetworks(t *testing.T) {
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, map[string]bool{"old.service": false})
+	if err := c.apply(meshSnapshot(meshMember)); err != nil {
+		t.Fatal(err)
+	}
+	region := string(kernel.region)
+	if err := c.apply(meshSnapshot(meshHoldMember)); err != nil {
+		t.Fatal(err)
+	}
+	if len(kernel.applied) != 1 || string(kernel.region) != region {
+		t.Fatalf("applied %d, region %s (was %s)", len(kernel.applied), kernel.region, region)
+	}
+	if c.member == nil || c.member.Hold || len(c.member.Networks) != 1 {
+		t.Fatalf("member = %+v", c.member)
+	}
+	status, _, ok := c.status(context.Background())
+	if !ok || !status.Held || len(status.Networks) != 1 || !status.Networks[0].Running {
+		t.Fatalf("status = %+v", status)
+	}
+	if !reflect.DeepEqual(status.Features, meshFeaturesWant()) {
+		t.Fatalf("features = %v", status.Features)
+	}
+	// The retry loop does not reapply while held.
+	c.retry()
+	if len(kernel.applied) != 1 {
+		t.Fatalf("retry applied: %d", len(kernel.applied))
+	}
+}
+
+func meshFeaturesWant() []string {
+	want := []string{panel.MeshFeatureHold}
+	if legacyKeeping {
+		want = []string{panel.MeshFeatureLegacyKeep, panel.MeshFeatureHold}
+	}
+	return want
+}
+
+func TestMeshHoldWithoutAPreviousMemberAppliesNothing(t *testing.T) {
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	if err := c.apply(meshSnapshot(meshHoldMember)); err != nil {
+		t.Fatal(err)
+	}
+	if len(kernel.applied) != 0 || kernel.region != nil || c.member != nil {
+		t.Fatalf("applied %+v, region %s, member %+v", kernel.applied, kernel.region, c.member)
+	}
+	status, _, ok := c.status(context.Background())
+	if !ok || !status.Held {
+		t.Fatalf("status = %+v, ok %v", status, ok)
+	}
+	// The first real member is applied afterwards.
+	if err := c.apply(meshSnapshot(meshMember)); err != nil || len(kernel.applied) != 1 || len(kernel.applied[0]) != 1 {
+		t.Fatalf("after hold: %v, applied %+v", err, kernel.applied)
+	}
+}
+
+func TestMeshAppliesADifferentMemberAfterAHold(t *testing.T) {
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	for _, member := range []string{meshMember, meshHoldMember, meshMemberEU} {
+		if err := c.apply(meshSnapshot(member)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(kernel.applied) != 2 || len(kernel.applied[1]) != 1 || kernel.applied[1][0].ID != "eu" {
+		t.Fatalf("applied = %+v", kernel.applied)
+	}
+	status, _, _ := c.status(context.Background())
+	if status.Held {
+		t.Fatalf("still held: %+v", status)
+	}
+}
+
+// The member equal to the one applied before the hold is not applied again:
+// the kernel still runs it, and nothing is removed.
+func TestMeshDoesNotReapplyTheSameMemberAfterAHold(t *testing.T) {
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	for _, member := range []string{meshMember, meshHoldMember, meshMember} {
+		if err := c.apply(meshSnapshot(member)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(kernel.applied) != 1 || len(kernel.applied[0]) != 1 {
+		t.Fatalf("applied = %+v", kernel.applied)
+	}
+	status, _, _ := c.status(context.Background())
+	if status.Held || len(status.Networks) != 1 || !status.Networks[0].Running {
+		t.Fatalf("status = %+v", status)
 	}
 }
