@@ -38,6 +38,9 @@ type fakeMesh struct {
 	statusErr  error
 	// applyErr is what ApplyMesh answers, nothing applied.
 	applyErr error
+	// refuseKept is what ApplyMesh answers to a list with a kept (layered)
+	// network, nothing applied.
+	refuseKept error
 	// bridges are the networks' externalBridge (by id), raw.
 	bridges map[string]json.RawMessage
 	// alerts are the networks' kernel alerts (by id); nodeAlerts the
@@ -70,6 +73,11 @@ func (f *fakeMesh) ApplyMesh(networks []panel.MeshNetwork) error {
 	}
 	if f.applyErr != nil {
 		return f.applyErr
+	}
+	for _, network := range networks {
+		if network.Layered != nil && f.refuseKept != nil {
+			return f.refuseKept
+		}
 	}
 	f.applied = append(f.applied, networks)
 	return nil

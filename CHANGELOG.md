@@ -19,6 +19,15 @@
   kept network keeps its stored id, its alert names it, and a kernel refusal
   is reported with a fixed text. The installed standalone installer's service
   and process are always part of the takeover check.
+- Mesh: a kept legacy network gives way when a panel network uses its id: it
+  is renamed once in the record and both networks run (nothing is withheld by
+  id). When the kernel refuses a list with the kept network, the panel's
+  networks are applied alone, the kept one carries `legacy_network_unmanaged`,
+  and the Agent retries every minute. `mesh takeover` no longer follows a
+  linked state directory, gives the record to the state directory's owner
+  through open descriptors, and repairs the owner of an existing record. The
+  docs now say that the panel's network running does not prove its secret, and
+  how to restore the kept item.
 
 ## 5.0.13 - 2026-11-29
 

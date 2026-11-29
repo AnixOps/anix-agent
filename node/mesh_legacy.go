@@ -18,8 +18,11 @@ import (
 // a legacy network the panel does not deliver is kept in that record and
 // submitted together with the panel's networks, so the switch to the Agent
 // never drops it silently. A panel legacy network of the same name replaces
-// it once the kernel runs that one. Nothing here holds the panel's networks
-// back: a local configuration that cannot be used is reported as an alert.
+// it; the record drops the kept one once the kernel reports that network
+// running, which does not prove the panel's secret is right. Nothing here
+// holds the panel's networks back: a local configuration that cannot be
+// used is reported as an alert, and a kept network the kernel refuses is
+// left out.
 
 // legacyKeeping: the standalone installer's configuration exists on Linux only.
 var legacyKeeping = runtime.GOOS == "linux"
@@ -30,7 +33,7 @@ const (
 	legacyDetailInvalid    = "the local legacy configuration is invalid; the legacy network is not kept"
 	legacyDetailIO         = "the local legacy configuration could not be read; retrying"
 	legacyDetailNameTaken  = "a local legacy network has this name; the panel's network is not applied"
-	legacyDetailIDTaken    = "id is used by a local legacy network"
+	legacyDetailRefused    = "the kernel refused the kept local legacy network; it is not applied"
 )
 
 // errKernelRefusedKept is what the report says when the kernel refuses a
@@ -59,8 +62,7 @@ type legacyPlan struct {
 	// submit are the networks for the kernel (before MeshHold); report the
 	// networks the status covers.
 	submit, report []panel.MeshNetwork
-	// kept counts the kept networks in submit; keptIDs are those the report
-	// carries, by id.
+	// kept counts the kept networks in submit; keptIDs are those, by id.
 	kept    int
 	keptIDs map[string]bool
 	// dropped are the panel networks not given to the kernel for a kept one
@@ -93,7 +95,8 @@ func (c *meshComponent) legacyFile() string {
 // each kept local network. A kept network is replaced by a panel network of
 // its name that is a legacy one the kernel may run (it then stays in the
 // record until the kernel runs the panel's); a panel network of its name
-// otherwise, or of its id, is not submitted. A local configuration that
+// otherwise is not submitted. A kept id that a panel network uses is
+// renamed, in the record too. A local configuration that
 // cannot be used holds nothing back: the plan is the panel's networks and
 // an alert for each. The panel's slice is never changed.
 func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) legacyPlan {
@@ -123,26 +126,38 @@ func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) legacyPla
 	}
 	plan.keptIDs, plan.dropped, plan.replaced = map[string]bool{}, map[string]string{}, map[string]string{}
 	var keptNetworks []panel.MeshNetwork
+	// A kept id is local: when a panel network uses it, the kept network
+	// gives way and is renamed, once, in the record.
+	renamed := map[string]string{}
 	for _, item := range items {
 		same, named := byName[item.Name]
 		if named && same.Kind == panel.MeshKindLegacy && !holdNow(same, nativeKeys) {
 			plan.replaced[item.Name] = same.ID
 			continue
 		}
-		network := panel.MeshNetwork{ID: item.ID, Name: item.Name, Kind: panel.MeshKindLegacy, Layered: item.Config}
-		keptNetworks = append(keptNetworks, network)
+		if byID[item.ID] {
+			used := make(map[string]bool, len(byID)+len(items))
+			for id := range byID {
+				used[id] = true
+			}
+			for _, other := range items {
+				used[other.ID] = true
+			}
+			item.ID = mesh.FreeLegacyID(mesh.LegacyPreferredID, used)
+			renamed[item.Name] = item.ID
+		}
+		keptNetworks = append(keptNetworks, panel.MeshNetwork{ID: item.ID, Name: item.Name, Kind: panel.MeshKindLegacy, Layered: item.Config})
+		plan.keptIDs[item.ID] = true
 		if named {
 			plan.dropped[same.ID] = legacyDetailNameTaken
 		}
-		if byID[item.ID] {
-			// The panel's network of this id is the one held: the kept
-			// one keeps its stored id.
-			if _, done := plan.dropped[item.ID]; !done {
-				plan.dropped[item.ID] = legacyDetailIDTaken
-			}
-			continue
+	}
+	if len(renamed) > 0 {
+		if err := c.renameKept(renamed); err != nil {
+			c.logger().WithError(err).Warn("Cannot update the record of the kept local legacy networks")
+		} else {
+			c.logger().Info("A panel network uses the id of a kept local legacy network; the kept one has a new id")
 		}
-		plan.keptIDs[item.ID] = true
 	}
 	if len(keptNetworks) == 0 && len(plan.dropped) == 0 {
 		return plan
@@ -156,11 +171,7 @@ func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) legacyPla
 	plan.submit = append(plan.submit, keptNetworks...)
 	plan.kept = len(keptNetworks)
 	plan.report = append(make([]panel.MeshNetwork, 0, len(panelNetworks)+len(keptNetworks)), panelNetworks...)
-	for _, network := range keptNetworks {
-		if plan.keptIDs[network.ID] {
-			plan.report = append(plan.report, network)
-		}
-	}
+	plan.report = append(plan.report, keptNetworks...)
 	return plan
 }
 
@@ -194,8 +205,27 @@ func (c *meshComponent) loadKept(panelNetworks []panel.MeshNetwork) ([]mesh.Kept
 	return items, err
 }
 
+// renameKept gives the kept networks of the record (by name) their new ids.
+func (c *meshComponent) renameKept(ids map[string]string) error {
+	c.legacyMu.Lock()
+	defer c.legacyMu.Unlock()
+	path := c.legacyFile()
+	items, err := mesh.LoadLegacyRecord(path)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		if id, ok := ids[items[i].Name]; ok {
+			items[i].ID = id
+		}
+	}
+	return mesh.WriteLegacyRecord(path, items)
+}
+
 // finishReplaced removes from the record the kept networks whose
-// replacement the kernel runs now (running, by id), once.
+// replacement the kernel reports running now (by id), once. Running does
+// not prove the panel's secret is right: the kept network is gone from the
+// record then, and can be restored by adding the item again.
 func (c *meshComponent) finishReplaced(running map[string]panel.MeshNetworkStatus) {
 	c.mu.Lock()
 	claimed := map[string]string{}
@@ -211,7 +241,7 @@ func (c *meshComponent) finishReplaced(running map[string]panel.MeshNetworkStatu
 	}
 	err := c.dropKept(claimed)
 	if err == nil {
-		c.logger().Info("The panel's legacy network runs; it replaces the kept local one")
+		c.logger().Info("The panel's legacy network is running; the kept local one is dropped from the record")
 		return
 	}
 	c.logger().WithError(err).Warn("Cannot update the record of the kept local legacy networks")

@@ -291,3 +291,59 @@ func TestInstallerNames(t *testing.T) {
 		t.Fatalf("nil: %+v", got)
 	}
 }
+
+func TestKeepLegacyRefusesALinkedDirectory(t *testing.T) {
+	state := t.TempDir()
+	elsewhere := t.TempDir()
+	if err := os.Symlink(elsewhere, filepath.Join(state, "mesh")); err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(state, "mesh", "legacy-kept.json")
+	if err := KeepLegacy(writeSource(t, legacySourceJSON), record, nil); err == nil {
+		t.Fatal("a record was written through a link")
+	}
+	if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
+		t.Fatalf("the link target holds %d files", len(entries))
+	}
+}
+
+func TestKeepLegacyRepairsTheOwnerOfAnExistingRecord(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	state := t.TempDir()
+	if err := os.Chown(state, 4242, 4343); err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(state, "mesh", "legacy-kept.json")
+	if err := WriteLegacyRecord(record, nil); err != nil { // root-owned
+		t.Fatal(err)
+	}
+	if err := KeepLegacy(writeSource(t, legacySourceJSON), record, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{record, filepath.Dir(record)} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if owner := info.Sys().(*syscall.Stat_t); owner.Uid != 4242 || owner.Gid != 4343 {
+			t.Fatalf("%s is owned by %d:%d", path, owner.Uid, owner.Gid)
+		}
+	}
+	// A linked record is not followed.
+	target := filepath.Join(t.TempDir(), "target.json")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(state, "mesh", "linked.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := KeepLegacy(writeSource(t, legacySourceJSON), link, nil); err == nil {
+		t.Fatal("a linked record was followed")
+	}
+	if info, _ := os.Stat(target); info.Sys().(*syscall.Stat_t).Uid == 4242 {
+		t.Fatal("the link target was given away")
+	}
+}

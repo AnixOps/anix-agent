@@ -81,6 +81,9 @@ type meshComponent struct {
 	dropped     map[string]string
 	replaced    map[string]string
 	legacyAlert string
+	// keptRefused: the kernel refused the list with the kept networks and
+	// runs the panel's alone.
+	keptRefused bool
 	// sendReport sends a mesh PackageReport; nil sends it on client's
 	// data plane (tests set it).
 	sendReport func(*agentv1pb.PackageReport) error
@@ -165,7 +168,7 @@ func (c *meshComponent) loop() {
 // program was taken over.
 func (c *meshComponent) retry() {
 	c.mu.Lock()
-	member, err, held, legacyAlert := c.member, c.err, c.held, c.legacyAlert
+	member, err, held, legacyAlert, keptRefused := c.member, c.err, c.held, c.legacyAlert, c.keptRefused
 	c.mu.Unlock()
 	// A held network waits for an updated kernel: no reapplying the others
 	// every minute until one of them may go.
@@ -176,7 +179,7 @@ func (c *meshComponent) retry() {
 			freed = freed || (held[network.ID] && !holdNow(network, nativeKeys))
 		}
 	}
-	if legacyAlert != "" || (member != nil && (freed || errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending))) {
+	if legacyAlert != "" || keptRefused || (member != nil && (freed || errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending))) {
 		_ = c.run(member)
 	}
 }
@@ -251,6 +254,7 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 	}
 	var err error
 	var held map[string]bool
+	keptRefused := false
 	switch {
 	case len(networks) > 0 && !c.core.MeshSupported():
 		err = vCore.ErrMeshUnsupported
@@ -269,6 +273,20 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 			// kernel's text goes to the log only.
 			c.logger().WithError(err).Warn("The kernel refused the mesh networks, a kept local legacy network among them")
 			err = errKernelRefusedKept
+			// Once more without the kept ones: the panel's networks run.
+			var panelOnly []panel.MeshNetwork
+			for _, network := range plan.submit {
+				if network.Layered == nil {
+					panelOnly = append(panelOnly, network)
+				}
+			}
+			panelOnly, panelHeld := c.admissible(panelOnly)
+			if retryErr := c.core.ApplyMesh(panelOnly); retryErr == nil {
+				err, networks, held, keptRefused = nil, panelOnly, panelHeld, true
+				c.logger().Warn("Applied the panel's mesh networks without the kept local legacy network; retrying with it every minute")
+			} else {
+				c.logger().WithError(retryErr).Warn("The kernel also refused the panel's mesh networks alone")
+			}
 		}
 	}
 	if !took.Found {
@@ -276,7 +294,7 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 	}
 	c.mu.Lock()
 	c.member, c.err, c.took, c.held = member, err, took, held
-	c.merged, c.keptIDs, c.dropped, c.replaced, c.legacyAlert = merged, plan.keptIDs, plan.dropped, plan.replaced, plan.alert
+	c.merged, c.keptIDs, c.dropped, c.replaced, c.legacyAlert, c.keptRefused = merged, plan.keptIDs, plan.dropped, plan.replaced, plan.alert, keptRefused
 	c.mu.Unlock()
 	if err == nil && len(networks) > 0 {
 		c.logger().WithField("networks", len(networks)).Info("Applied the mesh networks")
@@ -312,7 +330,7 @@ func (c *meshComponent) admissible(networks []panel.MeshNetwork) ([]panel.MeshNe
 func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, requests []panel.MeshRegionRequest, ok bool) {
 	c.mu.Lock()
 	member, applyErr, took, held := c.member, c.err, c.took, c.held
-	networks, keptIDs, dropped, legacyAlert := c.merged, c.keptIDs, c.dropped, c.legacyAlert
+	networks, keptIDs, dropped, legacyAlert, keptRefused := c.merged, c.keptIDs, c.dropped, c.legacyAlert, c.keptRefused
 	c.mu.Unlock()
 	status = panel.MeshStatus{Networks: []panel.MeshNetworkStatus{}, Takeover: took}
 	if member == nil {
@@ -402,6 +420,8 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 			switch {
 			case notGiven:
 				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: dropped[network.ID]}}
+			case keptRefused && keptIDs[network.ID]:
+				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyDetailRefused}}
 			case applyErr == nil && held[network.ID]:
 				code, detail := network.MeshHold(false)
 				entry.Alerts = []panel.MeshAlert{{Code: code, Detail: detail}}

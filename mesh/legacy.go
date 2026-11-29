@@ -277,6 +277,10 @@ func LoadLegacyRecord(path string) ([]KeptLegacy, error) {
 // WriteLegacyRecord writes the record, an empty list included: the file
 // marks the local configuration as read.
 func WriteLegacyRecord(path string, items []KeptLegacy) error {
+	return writeLegacyRecord(path, items, nil)
+}
+
+func writeLegacyRecord(path string, items []KeptLegacy, own *owner) error {
 	if items == nil {
 		items = []KeptLegacy{}
 	}
@@ -284,7 +288,7 @@ func WriteLegacyRecord(path string, items []KeptLegacy) error {
 	if err != nil {
 		return err
 	}
-	return WriteAtomic(path, ".legacy-kept-*.json", data)
+	return writeAtomicOwned(path, ".legacy-kept-*.json", data, own)
 }
 
 // KeepLegacy reads the standalone installer's configuration at source once
@@ -293,10 +297,13 @@ func WriteLegacyRecord(path string, items []KeptLegacy) error {
 // LegacyPreferredID, or the first of its -2, -3, ... not in used. A source
 // that cannot be used is an error and leaves no record. As root it gives
 // the record and its directory to the owner of the state directory (the
-// directory above the record's), so the Agent's user can read them.
+// directory above the record's), so the Agent's user can read them; it does
+// so also when the record exists already, so running it again repairs the
+// ownership. Neither is followed through a symbolic link.
 func KeepLegacy(source, record string, used map[string]bool) error {
+	own := stateOwner(record)
 	if _, err := os.Stat(record); err == nil {
-		return nil
+		return applyOwnership(record, own)
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return ioError(err)
 	}
@@ -312,49 +319,108 @@ func KeepLegacy(source, record string, used map[string]bool) error {
 		item.ID = FreeLegacyID(item.ID, used)
 		items = append(items, *item)
 	}
-	if err := WriteLegacyRecord(record, items); err != nil {
+	if err := writeLegacyRecord(record, items, own); err != nil {
 		return err
 	}
-	return chownToStateDir(record)
+	return chownDir(filepath.Dir(record), own)
 }
 
-// chownToStateDir gives record and its directory to the owner of the
-// directory above that one, when running as root.
-func chownToStateDir(record string) error {
+// owner is the user and group the record is given to.
+type owner struct{ uid, gid int }
+
+// stateOwner is the owner of the directory above the record's, when
+// running as root; nil for no change.
+func stateOwner(record string) *owner {
 	if os.Geteuid() != 0 {
 		return nil
 	}
-	dir := filepath.Dir(record)
-	info, err := os.Stat(filepath.Dir(dir))
+	info, err := os.Stat(filepath.Dir(filepath.Dir(record)))
 	if err != nil {
 		return nil // no state directory of the Agent yet: nothing to give it to.
 	}
-	owner, ok := info.Sys().(*syscall.Stat_t)
+	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return nil
 	}
-	for _, path := range []string{record, dir} {
-		if err := os.Lchown(path, int(owner.Uid), int(owner.Gid)); err != nil {
-			return err
-		}
+	return &owner{uid: int(stat.Uid), gid: int(stat.Gid)}
+}
+
+// applyOwnership gives the existing record and its directory to own, by
+// descriptors opened without following links.
+func applyOwnership(record string, own *owner) error {
+	if own == nil {
+		return nil
+	}
+	file, err := os.OpenFile(record, os.O_RDONLY|syscall.O_NOFOLLOW, 0) // #nosec G304 -- the Agent's own state file.
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if err := file.Chown(own.uid, own.gid); err != nil {
+		return err
+	}
+	return chownDir(filepath.Dir(record), own)
+}
+
+// chownDir gives dir to own through a descriptor opened without following
+// a link, once that descriptor is a directory.
+func chownDir(dir string, own *owner) error {
+	if own == nil {
+		return nil
+	}
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return &fs.PathError{Op: "open", Path: dir, Err: err}
+	}
+	defer syscall.Close(fd)
+	var stat syscall.Stat_t
+	if err := syscall.Fstat(fd, &stat); err != nil {
+		return &fs.PathError{Op: "stat", Path: dir, Err: err}
+	}
+	if stat.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	if err := syscall.Fchown(fd, own.uid, own.gid); err != nil {
+		return &fs.PathError{Op: "chown", Path: dir, Err: err}
 	}
 	return nil
 }
 
 // WriteAtomic writes data to path whole or not at all: a 0600 temporary
 // file in a 0700 directory, synced, renamed over path, then the directory
-// synced. pattern names the temporary file.
+// synced. pattern names the temporary file. The directory must be a real
+// directory, not a link.
 func WriteAtomic(path, pattern string, data []byte) error {
+	return writeAtomicOwned(path, pattern, data, nil)
+}
+
+// writeAtomicOwned is WriteAtomic that also gives the file to own (not nil)
+// before it takes its place, through the open temporary file.
+func writeAtomicOwned(path, pattern string, data []byte, own *owner) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%s is not a plain directory", dir)
+	}
+	// CreateTemp opens with O_EXCL: a planted link of that name is refused.
 	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return err
 	}
 	name := tmp.Name()
 	defer os.Remove(name) // #nosec G104 -- gone after the rename.
+	if own != nil {
+		if err := tmp.Chown(own.uid, own.gid); err != nil {
+			tmp.Close()
+			return err
+		}
+	}
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return err

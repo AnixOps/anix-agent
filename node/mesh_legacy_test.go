@@ -236,7 +236,7 @@ func TestMeshLegacyPanelManagedOfTheSameNameIsNotApplied(t *testing.T) {
 	}
 }
 
-func TestMeshLegacyStoredIDIsStable(t *testing.T) {
+func TestMeshLegacyKeptIDGivesWayToAPanelNetwork(t *testing.T) {
 	requireLegacyKeeping(t)
 	kernel := &fakeMesh{supported: true}
 	c := testMeshComponent(t, kernel, nil)
@@ -251,24 +251,74 @@ func TestMeshLegacyStoredIDIsStable(t *testing.T) {
 	if items := legacyRecordItems(t, c); items[0].ID != "legacy-local-2" {
 		t.Fatalf("record = %+v", items)
 	}
-	// A panel network takes the stored id: the kept one keeps it, the
-	// panel's is the one not applied.
+	// A panel network takes the stored id: the kept one is renamed, once,
+	// in the record, and both networks are applied.
 	if err := c.apply(meshSnapshot(legacyMember("legacy-local-2", "other"))); err != nil {
 		t.Fatal(err)
 	}
-	if applied := lastApplied(kernel); len(applied) != 1 || applied[0].Name != "office" || applied[0].ID != "legacy-local-2" {
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"legacy-local-2", "legacy-local"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	if applied := lastApplied(kernel); applied[0].Name != "other" || applied[1].Name != "office" {
 		t.Fatalf("applied = %+v", applied)
 	}
+	if items := legacyRecordItems(t, c); len(items) != 1 || items[0].ID != "legacy-local" {
+		t.Fatalf("record = %+v", items)
+	}
 	status, _, _ := c.status(context.Background())
-	if len(status.Networks) != 1 {
+	if len(status.Networks) != 2 || !status.Networks[0].Running || hasAlert(status.Networks[0].Alerts, panel.MeshAlertLegacyNetworkUnmanaged) ||
+		!hasAlert(status.Networks[1].Alerts, panel.MeshAlertLegacyNetworkUnmanaged) {
 		t.Fatalf("status = %+v", status)
 	}
-	detail, ok := alertDetail(status.Networks[0], panel.MeshAlertLegacyNetworkUnmanaged)
-	if !ok || detail != "id is used by a local legacy network" || status.Networks[0].Running || status.Networks[0].Error != "" {
-		t.Fatalf("panel entry = %+v", status.Networks[0])
+	// Stable afterwards.
+	if err := c.apply(meshSnapshot(legacyMember("cn", "other"))); err != nil {
+		t.Fatal(err)
 	}
-	if items := legacyRecordItems(t, c); items[0].ID != "legacy-local-2" {
+	if items := legacyRecordItems(t, c); items[0].ID != "legacy-local" {
 		t.Fatalf("record = %+v", items)
+	}
+}
+
+func TestMeshLegacyKernelRefusingTheKeptNetworkStillRunsThePanels(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true, refuseKept: errors.New("anixcore mesh: bad field near legacy-secret-value")}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, legacySourceJSON)
+	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
+		t.Fatal(err)
+	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	status, _, _ := c.status(context.Background())
+	payload, _ := json.Marshal(status)
+	if len(status.Networks) != 2 || !status.Networks[0].Running || status.Networks[0].Error != "" || strings.Contains(string(payload), "legacy-secret-value") {
+		t.Fatalf("status = %s", payload)
+	}
+	detail, ok := alertDetail(status.Networks[1], panel.MeshAlertLegacyNetworkUnmanaged)
+	if !ok || detail != "the kernel refused the kept local legacy network; it is not applied" || status.Networks[1].Error != "" {
+		t.Fatalf("kept entry = %+v", status.Networks[1])
+	}
+	if items := legacyRecordItems(t, c); len(items) != 1 {
+		t.Fatalf("record = %+v", items)
+	}
+	// Still refused: the retry keeps the panel's networks running.
+	c.retry()
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	// Fixed: the retry applies it with the kept one.
+	kernel.refuseKept = nil
+	c.retry()
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn", "legacy-local"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	status, _, _ = c.status(context.Background())
+	if detail, _ := alertDetail(status.Networks[1], panel.MeshAlertLegacyNetworkUnmanaged); detail == legacyDetailRefused {
+		t.Fatalf("status = %+v", status)
+	}
+	if c.keptRefused {
+		t.Fatal("the refusal state stays after the fix")
 	}
 }
 
