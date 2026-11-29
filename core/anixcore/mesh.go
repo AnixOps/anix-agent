@@ -21,7 +21,9 @@ import (
 // fields, and dns.resolver_address goes only to one that also lists
 // meshResolverAddressFeature; external_bridge only to one that lists
 // meshExternalBridgeFeature. routing.paths goes as it is only to a kernel that
-// lists meshPathsFeature; any other kernel gets "paths": []. A kernel that lists meshRegionRequestsFeature holds the node
+// lists meshPathsFeature; any other kernel gets "paths": []. A network's
+// region_request goes only to a kernel that lists
+// meshRegionRequestStateFeature. A kernel that lists meshRegionRequestsFeature holds the node
 // owner's region requests in the GET answer until
 // DELETE /v1/mesh/region_requests/{id}. The top-level region of the body
 // goes only to a kernel that lists meshRegionProbeFeature, which then also
@@ -37,7 +39,10 @@ const (
 	meshPathsFeature           = "mesh_paths"
 	meshRegionRequestsFeature  = "mesh_region_requests"
 	meshRegionProbeFeature     = "mesh_region_probe"
-	meshNativeKeysFeature      = "mesh_native_keys"
+	// meshRegionRequestStateFeature: a network's configuration takes
+	// region_request.
+	meshRegionRequestStateFeature = "mesh_region_request_state"
+	meshNativeKeysFeature         = "mesh_native_keys"
 )
 
 // meshTagPrefix starts the kernel tag of a mesh network.
@@ -115,6 +120,7 @@ func (c *Core) putMesh() error {
 		dns: c.client.meshDNS.Load(), dnsResolver: c.client.meshResolverAddress.Load(),
 		hostGroups: c.client.meshHostGroups.Load(), externalBridge: c.client.meshExternalBridge.Load(),
 		nativeKeys: c.client.meshNativeKeys.Load(), paths: c.client.meshPaths.Load(),
+		regionRequest: c.client.meshRegionRequestState.Load(),
 	})
 	// region goes only to a kernel that lists meshRegionProbeFeature: any
 	// other kernel refuses the whole body for it.
@@ -215,7 +221,7 @@ func (c *Core) DoneMeshRegionRequest(ctx context.Context, id string) error {
 
 // meshSections are the optional parts of a network the kernel takes.
 type meshSections struct {
-	dns, dnsResolver, hostGroups, externalBridge, nativeKeys, paths bool
+	dns, dnsResolver, hostGroups, externalBridge, nativeKeys, paths, regionRequest bool
 }
 
 // meshBody is the PUT /v1/mesh body of networks: each flat network of the
@@ -278,6 +284,10 @@ func meshBody(networks []panel.MeshNetwork, take meshSections) map[string]any {
 		}
 		if take.externalBridge && present(n.ExternalBridge) {
 			config["external_bridge"] = n.ExternalBridge
+		}
+		// null is no request: left out, as an older kernel refuses the key.
+		if take.regionRequest && present(n.RegionRequest) {
+			config["region_request"] = n.RegionRequest
 		}
 		out = append(out, config)
 	}

@@ -58,6 +58,12 @@ type MeshNetwork struct {
 	// routes, allow), only on a bridge node; it goes only to a kernel
 	// that takes it.
 	ExternalBridge json.RawMessage `json:"external_bridge,omitempty"`
+	// RegionRequest is the state of the node's latest region change
+	// request (appendix D.7 item 3: null, or id, region, state pending or
+	// rejected, reason, reject_reason), on its home network only; it goes
+	// only to a kernel that takes it, which then holds back its region
+	// change suggestion while the request is pending.
+	RegionRequest json.RawMessage `json:"region_request,omitempty"`
 }
 
 // MeshTakeover names the existing mesh program on the node: its system

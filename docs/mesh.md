@@ -76,6 +76,7 @@
 | `mesh_paths` | 网络配置的 `routing.paths`（自定义路径）由内核应用，`GET /v1/mesh` 的网络带 `paths[]`（路径状态，Agent 原样透传） | 0.5 |
 | `mesh_region_requests` | `GET /v1/mesh` 带 `region_requests`，并有 `DELETE /v1/mesh/region_requests/{id}` | 0.4 |
 | `mesh_region_probe` | `PUT /v1/mesh` 接受顶层 `region`，`GET /v1/mesh` 带 `region_probe` | 0.4 |
+| `mesh_region_request_state` | 网络配置接受 `region_request`（本机迁区申请的状态，面板只在本机所在区域网络下发）；申请待批时内核不给迁区建议 | 0.4 |
 | `mesh_native_keys` | 网络配置的 `network` 层接受 `native_keys`，`GET /v1/mesh` 带 `static_keys` | 0.3 |
 
 `region` 取自面板配置 `mesh` 成员中与 `networks` 同级的 `region`，Agent 原样放进 `PUT /v1/mesh` 的顶层（内核重启后的重发同样），不解释其字段，

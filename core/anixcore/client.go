@@ -94,7 +94,7 @@ type client struct {
 	// whether it takes dns.resolver_address, meshExternalBridge whether it
 	// takes external_bridge, meshPaths whether it applies routing.paths,
 	// meshRegionProbe whether it takes the top-level region.
-	mesh, meshDNS, meshResolverAddress, meshHostGroups, meshExternalBridge, meshPaths, meshRegionRequests, meshNativeKeys, meshRegionProbe atomic.Bool
+	mesh, meshDNS, meshResolverAddress, meshHostGroups, meshExternalBridge, meshPaths, meshRegionRequests, meshNativeKeys, meshRegionProbe, meshRegionRequestState atomic.Bool
 }
 
 func newClient(address, token string) *client {
@@ -171,6 +171,7 @@ func (c *client) status(ctx context.Context) error {
 	c.meshPaths.Store(c.mesh.Load() && slices.Contains(status.Features, meshPathsFeature))
 	c.meshRegionRequests.Store(c.mesh.Load() && slices.Contains(status.Features, meshRegionRequestsFeature))
 	c.meshRegionProbe.Store(c.mesh.Load() && slices.Contains(status.Features, meshRegionProbeFeature))
+	c.meshRegionRequestState.Store(c.mesh.Load() && slices.Contains(status.Features, meshRegionRequestStateFeature))
 	c.meshNativeKeys.Store(c.mesh.Load() && slices.Contains(status.Features, meshNativeKeysFeature))
 	return nil
 }
