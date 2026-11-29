@@ -266,6 +266,10 @@ type MeshNetworkStatus struct {
 	// target, via, state, unreachable, reason), passed on unchanged; the
 	// Agent does not read it.
 	Paths json.RawMessage `json:"paths,omitempty"`
+	// HostGroups is the kernel's host group state (networks[].hostGroups[]:
+	// cidr, role, advertising, withheld), passed on unchanged; the Agent
+	// does not read it. Left out when the kernel gives none.
+	HostGroups json.RawMessage `json:"hostGroups,omitempty"`
 }
 
 // MeshFailure is why the kernel does not run a network.
