@@ -124,7 +124,10 @@ func testMeshComponent(t *testing.T, kernel *fakeMesh, active map[string]bool) *
 		core:        kernel,
 		takeover:    &mesh.Takeover{StatePath: filepath.Join(t.TempDir(), "takeover.json"), Proc: t.TempDir(), Run: run},
 		bridgedPath: filepath.Join(t.TempDir(), "bridged.json"),
-		wake:        make(chan struct{}, 1),
+		// No local installer configuration unless a test writes one.
+		legacySource: filepath.Join(t.TempDir(), "mesh.json"),
+		legacyPath:   filepath.Join(t.TempDir(), "legacy-kept.json"),
+		wake:         make(chan struct{}, 1),
 	}
 }
 

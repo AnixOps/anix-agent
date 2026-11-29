@@ -56,6 +56,17 @@ type meshComponent struct {
 	// kernel that takes external_bridge; empty is defaultBridgedPath.
 	bridgedPath string
 	bridgedMu   sync.Mutex
+	// legacySource is the standalone installer's configuration and
+	// legacyPath the record of the local legacy networks kept from it;
+	// empty are the defaults (mesh_legacy.go). legacyWarned is the error
+	// text last logged, under runMu.
+	legacySource string
+	legacyPath   string
+	legacyWarned string
+	// merged are the networks last given to the kernel (the panel's and the
+	// kept local ones), keptIDs the ids of the kept ones.
+	merged  []panel.MeshNetwork
+	keptIDs map[string]bool
 	// sendReport sends a mesh PackageReport; nil sends it on client's
 	// data plane (tests set it).
 	sendReport func(*agentv1pb.PackageReport) error
@@ -151,7 +162,7 @@ func (c *meshComponent) retry() {
 			freed = freed || (held[network.ID] && !holdNow(network, nativeKeys))
 		}
 	}
-	if member != nil && (freed || errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending)) {
+	if errors.Is(err, errLegacyUnreadable) || (member != nil && (freed || errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending))) {
 		_ = c.run(member)
 	}
 }
@@ -177,7 +188,7 @@ func (c *meshComponent) apply(snapshot *agentv1pb.ConfigSnapshot) error {
 	}
 	err = c.run(member)
 	c.signal()
-	if errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending) {
+	if errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending) || errors.Is(err, errLegacyUnreadable) {
 		return nil
 	}
 	return err
@@ -197,6 +208,18 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 	took := &panel.MeshTakeoverResult{}
 	if member != nil {
 		networks = member.Networks
+	}
+	// The panel's networks plus the local legacy networks it does not
+	// deliver, in a slice of their own: the member stays as parsed.
+	// Only with a member: without one the node is not in the mesh, and
+	// the old program's takeover is not checked either.
+	var keptIDs map[string]bool
+	var legacyErr error
+	if member != nil {
+		networks, keptIDs, legacyErr = c.mergeLegacy(networks)
+	}
+	merged := networks
+	if member != nil {
 		if running := c.takeover.Detect(member.Takeover); len(running) > 0 {
 			took = &panel.MeshTakeoverResult{Found: true, Error: errTakeoverPending.Error()}
 		}
@@ -208,6 +231,9 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 	var err error
 	var held map[string]bool
 	switch {
+	case legacyErr != nil:
+		// Applying the panel's networks alone would drop the local one.
+		err = legacyErr
 	case len(networks) > 0 && !c.core.MeshSupported():
 		err = vCore.ErrMeshUnsupported
 	case len(networks) > 0 && took.Error != "":
@@ -226,6 +252,7 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 	}
 	c.mu.Lock()
 	c.member, c.err, c.took, c.held = member, err, took, held
+	c.merged, c.keptIDs = merged, keptIDs
 	c.mu.Unlock()
 	if err == nil && len(networks) > 0 {
 		c.logger().WithField("networks", len(networks)).Info("Applied the mesh networks")
@@ -261,11 +288,14 @@ func (c *meshComponent) admissible(networks []panel.MeshNetwork) ([]panel.MeshNe
 func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, requests []panel.MeshRegionRequest, ok bool) {
 	c.mu.Lock()
 	member, applyErr, took, held := c.member, c.err, c.took, c.held
+	networks, keptIDs := c.merged, c.keptIDs
 	c.mu.Unlock()
 	status = panel.MeshStatus{Networks: []panel.MeshNetworkStatus{}, Takeover: took}
 	if member == nil {
 		return status, nil, false
 	}
+	// Without a panel network Control refuses reports (not_assigned),
+	// so a kept local network alone is not reported either.
 	if len(member.Networks) == 0 {
 		return c.waitingStatus(ctx, member, status)
 	}
@@ -289,7 +319,7 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 	// know them (docs/protocols/intranet-mesh.md §15.12 item 9).
 	var residue map[string]bool
 	if readErr == nil && c.core.MeshSupported() {
-		residue = c.trackBridges(member.Networks, state.Networks, c.core.MeshExternalBridgeSupported())
+		residue = c.trackBridges(networks, state.Networks, c.core.MeshExternalBridgeSupported())
 	}
 	// lockHeld: the kernel reports external_bridge_lock_held, so another
 	// process on the host holds the bridge lock; it may be a hung older
@@ -335,7 +365,7 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 	for _, key := range state.StaticKeys {
 		keys[key.Network] = key.StaticKey
 	}
-	for _, network := range member.Networks {
+	for _, network := range networks {
 		entry, found := running[network.ID]
 		if !found {
 			entry = panel.MeshNetworkStatus{ID: network.ID, Peers: []panel.MeshPeerStatus{}}
@@ -352,6 +382,8 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertUnsupported, Detail: applyErr.Error()}}
 			case errors.Is(applyErr, errTakeoverPending):
 				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertTakeoverPending, Detail: applyErr.Error()}}
+			case errors.Is(applyErr, errLegacyUnreadable):
+				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyDetailUnreadable}}
 			case applyErr != nil:
 				entry.Error = applyErr.Error()
 			default:
@@ -383,6 +415,10 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 				Code:   panel.MeshAlertPathsUnsupported,
 				Detail: "the kernel does not apply custom paths (mesh_paths), so it runs this network on default routing; update it",
 			})
+		}
+		// A legacy network kept from the node's local configuration.
+		if keptIDs[network.ID] && !hasAlert(entry.Alerts, panel.MeshAlertLegacyNetworkUnmanaged) {
+			entry.Alerts = append(entry.Alerts, panel.MeshAlert{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyDetailKept})
 		}
 		if residue[network.ID] && !hasAlert(entry.Alerts, panel.MeshAlertExternalBridgeDowngradeResidue) {
 			entry.Alerts = append(entry.Alerts, panel.MeshAlert{
@@ -635,13 +671,18 @@ func writeBridged(path string, bridged map[string]bool) error {
 	if err != nil {
 		return err
 	}
+	return writeAtomic(path, ".bridged-*.json", data)
+}
+
+// writeAtomic writes data to path whole or not at all: a 0600 temporary
+// file in a 0700 directory, synced, renamed over path, then the directory
+// synced. pattern names the temporary file.
+func writeAtomic(path, pattern string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	// Written whole or not at all: a temporary file, synced, renamed over
-	// the record, then the directory synced.
-	tmp, err := os.CreateTemp(dir, ".bridged-*.json")
+	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return err
 	}

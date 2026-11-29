@@ -147,6 +147,18 @@ func (m *Mesh) Validate() error {
 	return nil
 }
 
+// Check applies to one network the per-network rules of Mesh.Validate:
+// a valid id, and a name, secret and address.
+func (n MeshNetwork) Check() error {
+	if !meshID(n.ID) {
+		return fmt.Errorf("network id %q is invalid", n.ID)
+	}
+	if n.Name == "" || n.Secret == "" || n.Address == "" {
+		return fmt.Errorf("network %s: name, secret and address are required", n.ID)
+	}
+	return nil
+}
+
 // meshID tells whether id is 1-32 lowercase letters, digits or dashes.
 func meshID(id string) bool {
 	if id == "" || len(id) > 32 {
@@ -256,8 +268,8 @@ type MeshPeerStatus struct {
 // start_refused (R12), external_bridge_lock_held, and the code of a network it holds back
 // (failure, such as native_keys_pending); the Agent raises unsupported,
 // takeover_pending, native_keys_unsupported, invalid_kind,
-// external_bridge_unsupported, external_bridge_downgrade_residue and
-// paths_unsupported.
+// external_bridge_unsupported, external_bridge_downgrade_residue,
+// paths_unsupported and legacy_network_unmanaged.
 const (
 	MeshAlertTakeoverPending  = "takeover_pending"
 	MeshAlertAddressConflict  = "address_conflict"
@@ -284,6 +296,11 @@ const (
 	// MeshAlertPathsUnsupported: the kernel does not list mesh_paths, so
 	// the network runs on default routing without its custom paths.
 	MeshAlertPathsUnsupported = "paths_unsupported"
+	// MeshAlertLegacyNetworkUnmanaged: the network is a legacy one the
+	// Agent kept from the node's local configuration because the panel does
+	// not deliver it; also raised on every network while that local
+	// configuration cannot be read.
+	MeshAlertLegacyNetworkUnmanaged = "legacy_network_unmanaged"
 )
 
 // MeshAlert is one alert of a network.
