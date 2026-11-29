@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"runtime"
+	"slices"
 
 	"github.com/AnixOps/anix-agent/v5/api/panel"
 	"github.com/AnixOps/anix-agent/v5/common/layout"
@@ -40,21 +41,21 @@ const (
 // list that holds a kept network: the kernel's text stays in the log.
 var errKernelRefusedKept = errors.New("the kernel refused the mesh configuration; see the Agent log")
 
-// legacyKeptDetail is the alert detail of the kept network name.
+// legacyKeptDetail is the alert detail of the kept network: its name only.
 func legacyKeptDetail(name string) string {
-	return "kept from the local installer configuration: legacy network " + name + " is not delivered by the panel"
+	return name
 }
 
-// legacyErrorDetail is the alert detail for why the local configuration
-// cannot be used.
-func legacyErrorDetail(err error) string {
+// legacyErrorDetail is the alert detail and reason for why the local
+// configuration cannot be used.
+func legacyErrorDetail(err error) (detail, reason string) {
 	switch {
 	case errors.Is(err, mesh.ErrLegacyPermission), errors.Is(err, fs.ErrPermission):
-		return legacyDetailPermission
+		return legacyDetailPermission, panel.MeshLegacyReasonConfigPermission
 	case errors.Is(err, mesh.ErrLegacyInvalid):
-		return legacyDetailInvalid
+		return legacyDetailInvalid, panel.MeshLegacyReasonConfigInvalid
 	}
-	return legacyDetailIO
+	return legacyDetailIO, panel.MeshLegacyReasonConfigIO
 }
 
 // legacyPlan is what mergeLegacy decided.
@@ -75,6 +76,8 @@ type legacyPlan struct {
 	// alert is the detail raised on every panel network while the local
 	// configuration cannot be used; empty for none.
 	alert string
+	// alertReason is the reason code of that alert.
+	alertReason string
 }
 
 func (c *meshComponent) legacySourceFile() string {
@@ -106,7 +109,7 @@ func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) legacyPla
 	}
 	items, err := c.loadKept(panelNetworks)
 	if err != nil {
-		plan.alert = legacyErrorDetail(err)
+		plan.alert, plan.alertReason = legacyErrorDetail(err)
 		if text := err.Error(); text != c.legacyWarned {
 			c.legacyWarned = text
 			c.logger().WithError(err).Warn("The local legacy network is not kept: the local configuration cannot be used")
@@ -129,6 +132,15 @@ func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) legacyPla
 	// A kept id is local: when a panel network uses it, the kept network
 	// gives way and is renamed, once, in the record.
 	renamed := map[string]string{}
+	// used holds the panel's ids and every stored kept id, and grows by
+	// each id given out in this round: two renamed items never share one.
+	used := make(map[string]bool, len(byID)+len(items))
+	for id := range byID {
+		used[id] = true
+	}
+	for _, other := range items {
+		used[other.ID] = true
+	}
 	for _, item := range items {
 		same, named := byName[item.Name]
 		if named && same.Kind == panel.MeshKindLegacy && !holdNow(same, nativeKeys) {
@@ -136,14 +148,8 @@ func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) legacyPla
 			continue
 		}
 		if byID[item.ID] {
-			used := make(map[string]bool, len(byID)+len(items))
-			for id := range byID {
-				used[id] = true
-			}
-			for _, other := range items {
-				used[other.ID] = true
-			}
 			item.ID = mesh.FreeLegacyID(mesh.LegacyPreferredID, used)
+			used[item.ID] = true
 			renamed[item.Name] = item.ID
 		}
 		keptNetworks = append(keptNetworks, panel.MeshNetwork{ID: item.ID, Name: item.Name, Kind: panel.MeshKindLegacy, Layered: item.Config})
@@ -178,31 +184,123 @@ func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) legacyPla
 // loadKept reads the record, keeping the local configuration into one
 // first when there is none. Any failure leaves the record as it was: none
 // is written for a configuration that cannot be used, so a later fix or
-// `anix-agent mesh takeover` as root can still keep it.
+// `anix-agent mesh takeover` as root can still keep it. The panel's legacy
+// networks are tracked on the way (trackLegacy), and a network whose name
+// is retired is not answered.
 func (c *meshComponent) loadKept(panelNetworks []panel.MeshNetwork) ([]mesh.KeptLegacy, error) {
 	c.legacyMu.Lock()
 	defer c.legacyMu.Unlock()
 	path := c.legacyFile()
-	items, err := mesh.LoadLegacyRecord(path)
-	if err == nil || !errors.Is(err, fs.ErrNotExist) {
-		return items, err
+	state, err := mesh.LoadLegacyState(path)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		used := make(map[string]bool, len(panelNetworks))
+		for _, network := range panelNetworks {
+			used[network.ID] = true
+		}
+		keep := c.legacyKeep
+		if keep == nil {
+			keep = mesh.KeepLegacy
+		}
+		if err := keep(c.legacySourceFile(), path, used); err != nil {
+			return nil, err
+		}
+		state, err = mesh.LoadLegacyState(path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
 	}
-	used := make(map[string]bool, len(panelNetworks))
+	c.trackLegacy(path, &state, panelNetworks)
+	items := make([]mesh.KeptLegacy, 0, len(state.Networks))
+	for _, item := range state.Networks {
+		if !slices.Contains(state.Retired, item.Name) {
+			items = append(items, item)
+		}
+	}
+	return items, nil
+}
+
+// trackLegacy compares the panel's legacy networks with those delivered
+// before (in memory; from the record after a restart). A name that is gone
+// is retired: it is added to the record's retired names, so the installer's
+// local copy is never merged back at a later takeover; the installer's file
+// itself is never removed (retireSource only logs). A
+// name delivered again leaves the retired names. The record is written
+// (created when there is none) when its names change; the caller holds
+// legacyMu and state is the record as read, updated here.
+func (c *meshComponent) trackLegacy(path string, state *mesh.LegacyState, panelNetworks []panel.MeshNetwork) {
+	var current []string
 	for _, network := range panelNetworks {
-		used[network.ID] = true
+		if network.Kind == panel.MeshKindLegacy {
+			current = append(current, network.Name)
+		}
 	}
-	keep := c.legacyKeep
-	if keep == nil {
-		keep = mesh.KeepLegacy
+	if len(slices.Compact(slices.Sorted(slices.Values(current)))) > 64 {
+		// More names than the record holds: the cut would push a delivered
+		// name out and retire it falsely, so nothing is tracked.
+		if !c.trackLimitWarned {
+			c.trackLimitWarned = true
+			c.logger().Warn("The panel delivers more than 64 legacy networks; retirement of legacy networks is not tracked")
+		}
+		return
 	}
-	if err := keep(c.legacySourceFile(), path, used); err != nil {
-		return nil, err
+	current = mesh.NormalizeLegacyNames(current)
+	prior := state.Delivered
+	if c.delivered != nil {
+		prior = c.delivered
 	}
-	items, err = mesh.LoadLegacyRecord(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+	retired := slices.Clone(state.Retired)
+	for _, name := range prior {
+		if !slices.Contains(current, name) && !slices.Contains(retired, name) {
+			retired = append(retired, name)
+		}
 	}
-	return items, err
+	retired = slices.DeleteFunc(retired, func(name string) bool { return slices.Contains(current, name) })
+	retired = mesh.NormalizeLegacyNames(retired)
+	if !slices.Equal(current, state.Delivered) || !slices.Equal(retired, state.Retired) {
+		next := *state
+		next.Retired, next.Delivered = retired, current
+		if err := mesh.WriteLegacyState(path, next); err != nil {
+			c.logger().WithError(err).Warn("Cannot update the record of the kept local legacy networks")
+			return // tracked again next round: c.delivered still holds the earlier names.
+		}
+		*state = next
+		if state.Delivered == nil {
+			state.Delivered = []string{}
+		}
+	}
+	c.delivered = current
+	if c.delivered == nil {
+		c.delivered = []string{}
+	}
+	c.retireSource(state.Retired)
+}
+
+// retireSource logs, once for each newly retired name (again after the
+// name was delivered anew and retired again), that the panel no longer
+// delivers that legacy network. It removes nothing: the installer's local
+// copy is the operator's to decommission and stays in place, ignored.
+func (c *meshComponent) retireSource(retired []string) {
+	for name := range c.retiredHandled {
+		if !slices.Contains(retired, name) {
+			delete(c.retiredHandled, name)
+		}
+	}
+	fresh := false
+	for _, name := range retired {
+		if !c.retiredHandled[name] {
+			if c.retiredHandled == nil {
+				c.retiredHandled = map[string]bool{}
+			}
+			c.retiredHandled[name] = true
+			fresh = true
+		}
+	}
+	if fresh {
+		c.logger().Info("A legacy network is no longer delivered by the panel; the installer's local copy is left in place and ignored")
+	}
 }
 
 // renameKept gives the kept networks of the record (by name) their new ids.
@@ -210,16 +308,16 @@ func (c *meshComponent) renameKept(ids map[string]string) error {
 	c.legacyMu.Lock()
 	defer c.legacyMu.Unlock()
 	path := c.legacyFile()
-	items, err := mesh.LoadLegacyRecord(path)
+	state, err := mesh.LoadLegacyState(path)
 	if err != nil {
 		return err
 	}
-	for i := range items {
-		if id, ok := ids[items[i].Name]; ok {
-			items[i].ID = id
+	for i := range state.Networks {
+		if id, ok := ids[state.Networks[i].Name]; ok {
+			state.Networks[i].ID = id
 		}
 	}
-	return mesh.WriteLegacyRecord(path, items)
+	return mesh.WriteLegacyState(path, state)
 }
 
 // finishReplaced removes from the record the kept networks whose
@@ -254,23 +352,29 @@ func (c *meshComponent) finishReplaced(running map[string]panel.MeshNetworkStatu
 	c.mu.Unlock()
 }
 
-// dropKept removes the kept networks named in names from the record.
+// dropKept removes the kept networks named in names from the record; the
+// panel delivers those names, so they also count as delivered.
 func (c *meshComponent) dropKept(names map[string]string) error {
 	c.legacyMu.Lock()
 	defer c.legacyMu.Unlock()
 	path := c.legacyFile()
-	items, err := mesh.LoadLegacyRecord(path)
+	state, err := mesh.LoadLegacyState(path)
 	if err != nil {
 		return err
 	}
-	rest := make([]mesh.KeptLegacy, 0, len(items))
-	for _, item := range items {
+	rest := make([]mesh.KeptLegacy, 0, len(state.Networks))
+	for _, item := range state.Networks {
 		if _, gone := names[item.Name]; !gone {
 			rest = append(rest, item)
 		}
 	}
-	if len(rest) == len(items) {
+	if len(rest) == len(state.Networks) {
 		return nil
 	}
-	return mesh.WriteLegacyRecord(path, rest)
+	state.Networks = rest
+	for name := range names {
+		state.Delivered = append(state.Delivered, name)
+	}
+	state.Delivered = mesh.NormalizeLegacyNames(state.Delivered)
+	return mesh.WriteLegacyState(path, state)
 }

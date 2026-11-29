@@ -3,10 +3,12 @@ package mesh
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -345,5 +347,148 @@ func TestKeepLegacyRepairsTheOwnerOfAnExistingRecord(t *testing.T) {
 	}
 	if info, _ := os.Stat(target); info.Sys().(*syscall.Stat_t).Uid == 4242 {
 		t.Fatal("the link target was given away")
+	}
+}
+
+// fakeRoot makes the package act as root for a normal user: the descriptors'
+// ownership changes are recorded, not made.
+func fakeRoot(t *testing.T) *[][2]int {
+	t.Helper()
+	var calls [][2]int
+	oldEuid, oldChown := geteuid, fchown
+	geteuid = func() int { return 0 }
+	fchown = func(fd, uid, gid int) error {
+		calls = append(calls, [2]int{uid, gid})
+		return nil
+	}
+	t.Cleanup(func() { geteuid, fchown = oldEuid, oldChown })
+	return &calls
+}
+
+func TestKeepLegacyRepairPathOwnsTheRecordAsRoot(t *testing.T) {
+	calls := fakeRoot(t)
+	state := t.TempDir()
+	info, err := os.Stat(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [2]int{int(info.Sys().(*syscall.Stat_t).Uid), int(info.Sys().(*syscall.Stat_t).Gid)}
+	record := filepath.Join(state, "mesh", "legacy-kept.json")
+	if err := WriteLegacyRecord(record, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := KeepLegacy(writeSource(t, legacySourceJSON), record, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The record and its directory.
+	if len(*calls) != 2 || (*calls)[0] != want || (*calls)[1] != want {
+		t.Fatalf("chown calls = %v, want two of %v", *calls, want)
+	}
+	// A hard-linked record is refused and nothing is given away.
+	*calls = nil
+	linked := filepath.Join(state, "mesh", "linked.json")
+	if err := os.Link(record, linked); err != nil {
+		t.Skipf("no hard links here: %v", err)
+	}
+	for _, path := range []string{record, linked} {
+		if err := KeepLegacy(writeSource(t, legacySourceJSON), path, nil); !errors.Is(err, ErrLegacyInvalid) {
+			t.Fatalf("%s: %v", path, err)
+		}
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("chown calls = %v", *calls)
+	}
+	// A linked record is not followed either.
+	link := filepath.Join(state, "mesh", "symlink.json")
+	if err := os.Symlink(linked, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := KeepLegacy(writeSource(t, legacySourceJSON), link, nil); !errors.Is(err, ErrLegacyInvalid) || len(*calls) != 0 {
+		t.Fatalf("symlink: %v, calls %v", err, *calls)
+	}
+}
+
+func TestKeepLegacyNewRecordIsOwnedThroughItsDescriptor(t *testing.T) {
+	calls := fakeRoot(t)
+	record := filepath.Join(t.TempDir(), "state", "mesh", "legacy-kept.json")
+	if err := os.MkdirAll(filepath.Dir(filepath.Dir(record)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := KeepLegacy(writeSource(t, legacySourceJSON), record, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(*calls) != 2 { // the temporary file, the directory
+		t.Fatalf("chown calls = %v", *calls)
+	}
+}
+
+func TestLoadLegacyRecordRefusesALinkedFile(t *testing.T) {
+	dir := t.TempDir()
+	record := filepath.Join(dir, "legacy-kept.json")
+	if err := WriteLegacyRecord(record, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadLegacyRecord(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(record, filepath.Join(dir, "other.json")); err != nil {
+		t.Skipf("no hard links here: %v", err)
+	}
+	if _, err := LoadLegacyRecord(record); !errors.Is(err, ErrLegacyInvalid) {
+		t.Fatalf("hard link: %v", err)
+	}
+	link := filepath.Join(dir, "sym.json")
+	if err := os.Symlink(record, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadLegacyRecord(link); !errors.Is(err, ErrLegacyInvalid) {
+		t.Fatalf("symlink: %v", err)
+	}
+}
+
+func TestWriteAtomicLeavesOnlyTheFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "mesh")
+	path := filepath.Join(dir, "x.json")
+	for _, content := range []string{"one", "two"} {
+		if err := WriteAtomic(path, ".x-*.json", []byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := os.ReadFile(path)
+	entries, _ := os.ReadDir(dir)
+	if err != nil || string(data) != "two" || len(entries) != 1 {
+		t.Fatalf("data %q, %v, entries %d", data, err, len(entries))
+	}
+	if info, _ := os.Stat(path); info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %v", info.Mode())
+	}
+}
+
+func TestLegacyStateKeepsRetiredAndDeliveredNames(t *testing.T) {
+	record := filepath.Join(t.TempDir(), "mesh", "legacy-kept.json")
+	state := LegacyState{Retired: []string{"b", "a", "b", ""}, Delivered: []string{"z"}}
+	if err := WriteLegacyState(record, state); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadLegacyState(record)
+	if err != nil || !reflect.DeepEqual(got.Retired, []string{"a", "b"}) || !reflect.DeepEqual(got.Delivered, []string{"z"}) || len(got.Networks) != 0 {
+		t.Fatalf("state = %+v, %v", got, err)
+	}
+	// A record without the names loads too.
+	if err := WriteLegacyRecord(record, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := LoadLegacyState(record); err != nil || got.Retired != nil || got.Delivered != nil {
+		t.Fatalf("state = %+v, %v", got, err)
+	}
+}
+
+func TestNormalizeLegacyNamesIsBounded(t *testing.T) {
+	var names []string
+	for i := 0; i < 100; i++ {
+		names = append(names, fmt.Sprintf("n%03d", i))
+	}
+	if got := NormalizeLegacyNames(names); len(got) != 64 {
+		t.Fatalf("len = %d", len(got))
 	}
 }

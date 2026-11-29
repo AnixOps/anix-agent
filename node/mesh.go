@@ -34,6 +34,10 @@ import (
 // meshStatusInterval spaces out the status reports.
 var meshStatusInterval = time.Minute
 
+// meshPlatform is the operating system reported in mesh.status; tests
+// override it.
+var meshPlatform = runtime.GOOS
+
 // meshComponent runs the mesh member on the kernel.
 type meshComponent struct {
 	core     vCore.MeshApplier
@@ -63,6 +67,10 @@ type meshComponent struct {
 	legacySource string
 	legacyPath   string
 	legacyWarned string
+	// keptRefusalWarned is the state of the kept network's refusal last
+	// logged (the kernel's text and the outcome), under runMu; empty when
+	// the kernel takes the list with it.
+	keptRefusalWarned string
 	// legacyKeep keeps the local configuration into the record; nil is
 	// mesh.KeepLegacy. installerFiles tell the standalone installer is
 	// installed; nil is mesh.InstallerFiles. legacyMu serializes the
@@ -70,6 +78,13 @@ type meshComponent struct {
 	legacyKeep     func(source, record string, used map[string]bool) error
 	installerFiles []string
 	legacyMu       sync.Mutex
+	// delivered are the names of the panel's legacy networks as last
+	// applied (nil before the first), retiredHandled the retired names
+	// that were logged as retired. Both under legacyMu.
+	delivered      []string
+	retiredHandled map[string]bool
+	// trackLimitWarned: the warning for more than 64 legacy names was logged.
+	trackLimitWarned bool
 	// merged are the networks the status covers (the panel's and the kept
 	// local ones), keptIDs the ids of the kept ones; dropped the panel
 	// networks not given to the kernel for a kept one (by id, with the
@@ -81,6 +96,8 @@ type meshComponent struct {
 	dropped     map[string]string
 	replaced    map[string]string
 	legacyAlert string
+	// legacyAlertReason is the reason code of legacyAlert.
+	legacyAlertReason string
 	// keptRefused: the kernel refused the list with the kept networks and
 	// runs the panel's alone.
 	keptRefused bool
@@ -268,24 +285,43 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 		}
 		c.core.SetMeshRegion(region)
 		err = c.core.ApplyMesh(networks)
+		if err == nil || plan.kept == 0 {
+			c.keptRefusalWarned = ""
+		}
 		if err != nil && plan.kept > 0 && !errors.Is(err, vCore.ErrMeshUnsupported) {
 			// The kept network comes from the node, not the panel: the
 			// kernel's text goes to the log only.
-			c.logger().WithError(err).Warn("The kernel refused the mesh networks, a kept local legacy network among them")
+			refusal := err
 			err = errKernelRefusedKept
-			// Once more without the kept ones: the panel's networks run.
+			// Once more without the kept ones: the panel's networks run,
+			// those that a kept one held back (same name) included.
 			var panelOnly []panel.MeshNetwork
-			for _, network := range plan.submit {
+			for _, network := range plan.report {
 				if network.Layered == nil {
 					panelOnly = append(panelOnly, network)
 				}
 			}
 			panelOnly, panelHeld := c.admissible(panelOnly)
-			if retryErr := c.core.ApplyMesh(panelOnly); retryErr == nil {
-				err, networks, held, keptRefused = nil, panelOnly, panelHeld, true
-				c.logger().Warn("Applied the panel's mesh networks without the kept local legacy network; retrying with it every minute")
+			retryErr := c.core.ApplyMesh(panelOnly)
+			// Logged once for each distinct state, not on every retry.
+			state := refusal.Error() + "\x00"
+			if retryErr == nil {
+				state += "applied"
 			} else {
-				c.logger().WithError(retryErr).Warn("The kernel also refused the panel's mesh networks alone")
+				state += retryErr.Error()
+			}
+			if warn := state != c.keptRefusalWarned; warn {
+				c.keptRefusalWarned = state
+				c.logger().WithError(refusal).Warn("The kernel refused the mesh networks, a kept local legacy network among them")
+				if retryErr != nil {
+					c.logger().WithError(retryErr).Warn("The kernel also refused the panel's mesh networks alone")
+				} else {
+					c.logger().Warn("Applied the panel's mesh networks without the kept local legacy network; retrying with it every minute")
+				}
+			}
+			if retryErr == nil {
+				err, networks, held, keptRefused = nil, panelOnly, panelHeld, true
+				plan.dropped = nil // applied now: the kept network does not hold them back.
 			}
 		}
 	}
@@ -294,7 +330,7 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 	}
 	c.mu.Lock()
 	c.member, c.err, c.took, c.held = member, err, took, held
-	c.merged, c.keptIDs, c.dropped, c.replaced, c.legacyAlert, c.keptRefused = merged, plan.keptIDs, plan.dropped, plan.replaced, plan.alert, keptRefused
+	c.merged, c.keptIDs, c.dropped, c.replaced, c.legacyAlert, c.legacyAlertReason, c.keptRefused = merged, plan.keptIDs, plan.dropped, plan.replaced, plan.alert, plan.alertReason, keptRefused
 	c.mu.Unlock()
 	if err == nil && len(networks) > 0 {
 		c.logger().WithField("networks", len(networks)).Info("Applied the mesh networks")
@@ -330,9 +366,12 @@ func (c *meshComponent) admissible(networks []panel.MeshNetwork) ([]panel.MeshNe
 func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, requests []panel.MeshRegionRequest, ok bool) {
 	c.mu.Lock()
 	member, applyErr, took, held := c.member, c.err, c.took, c.held
-	networks, keptIDs, dropped, legacyAlert, keptRefused := c.merged, c.keptIDs, c.dropped, c.legacyAlert, c.keptRefused
+	networks, keptIDs, dropped, legacyAlert, legacyReason, keptRefused := c.merged, c.keptIDs, c.dropped, c.legacyAlert, c.legacyAlertReason, c.keptRefused
 	c.mu.Unlock()
-	status = panel.MeshStatus{Networks: []panel.MeshNetworkStatus{}, Takeover: took}
+	status = panel.MeshStatus{Networks: []panel.MeshNetworkStatus{}, Takeover: took, Platform: meshPlatform}
+	if legacyKeeping {
+		status.Features = []string{panel.MeshFeatureLegacyKeep}
+	}
 	if member == nil {
 		return status, nil, false
 	}
@@ -419,9 +458,9 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 			entry = panel.MeshNetworkStatus{ID: network.ID, Peers: []panel.MeshPeerStatus{}}
 			switch {
 			case notGiven:
-				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: dropped[network.ID]}}
+				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: dropped[network.ID], Reason: panel.MeshLegacyReasonNameTaken}}
 			case keptRefused && keptIDs[network.ID]:
-				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyDetailRefused}}
+				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyDetailRefused, Reason: panel.MeshLegacyReasonKernelRefused}}
 			case applyErr == nil && held[network.ID]:
 				code, detail := network.MeshHold(false)
 				entry.Alerts = []panel.MeshAlert{{Code: code, Detail: detail}}
@@ -442,6 +481,11 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 		}
 		if entry.Peers == nil {
 			entry.Peers = []panel.MeshPeerStatus{}
+		}
+		// Only a kept network carries its name; the kernel's own is dropped.
+		entry.Name = ""
+		if keptIDs[network.ID] && !notGiven {
+			entry.Name = network.Name
 		}
 		// Why the kernel holds the network (native_keys_pending, ...)
 		// goes as an alert.
@@ -472,9 +516,9 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 		if !hasAlert(entry.Alerts, panel.MeshAlertLegacyNetworkUnmanaged) {
 			switch {
 			case keptIDs[network.ID] && !notGiven:
-				entry.Alerts = append(entry.Alerts, panel.MeshAlert{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyKeptDetail(network.Name)})
+				entry.Alerts = append(entry.Alerts, panel.MeshAlert{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyKeptDetail(network.Name), Reason: panel.MeshLegacyReasonKept})
 			case legacyAlert != "":
-				entry.Alerts = append(entry.Alerts, panel.MeshAlert{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyAlert})
+				entry.Alerts = append(entry.Alerts, panel.MeshAlert{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyAlert, Reason: legacyReason})
 			}
 		}
 		if residue[network.ID] && !hasAlert(entry.Alerts, panel.MeshAlertExternalBridgeDowngradeResidue) {

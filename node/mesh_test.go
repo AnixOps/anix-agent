@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -946,6 +947,44 @@ func TestMeshPassesTheRegionOnAndDropsAnInvalidOne(t *testing.T) {
 		if status, _, ok := c.status(context.Background()); !ok || len(status.Networks) != 1 {
 			t.Fatalf("%s: status = %+v", bad, status)
 		}
+	}
+}
+
+func TestMeshStatusCarriesThePlatform(t *testing.T) {
+	old := meshPlatform
+	meshPlatform = "windows"
+	t.Cleanup(func() { meshPlatform = old })
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	if err := c.apply(meshSnapshot(meshMember)); err != nil {
+		t.Fatal(err)
+	}
+	status, _, _ := c.status(context.Background())
+	payload, _ := json.Marshal(status)
+	if !strings.Contains(string(payload), `"platform":"`+meshPlatform+`"`) {
+		t.Fatalf("payload = %s", payload)
+	}
+}
+
+func TestMeshStatusCarriesTheFeatures(t *testing.T) {
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	if err := c.apply(meshSnapshot(meshMember)); err != nil {
+		t.Fatal(err)
+	}
+	status, _, _ := c.status(context.Background())
+	payload, _ := json.Marshal(status)
+	has := strings.Contains(string(payload), `"features":["mesh_legacy_keep"]`)
+	if has != legacyKeeping {
+		t.Fatalf("payload = %s", payload)
+	}
+}
+
+func TestMeshStatusCarriesTheFeaturesWithoutAMember(t *testing.T) {
+	c := testMeshComponent(t, &fakeMesh{supported: true}, nil)
+	status, _, _ := c.status(context.Background())
+	if legacyKeeping && !reflect.DeepEqual(status.Features, []string{"mesh_legacy_keep"}) {
+		t.Fatalf("features = %v", status.Features)
 	}
 }
 

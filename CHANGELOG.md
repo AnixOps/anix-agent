@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Added
+
+- Mesh: `mesh.status` carries a top-level `platform` (the node's operating
+  system as Go names it), so the panel can tell which nodes may bridge a
+  legacy network.
+- Mesh: the `legacy_network_unmanaged` alert carries a machine-readable
+  `reason` (`config_permission`, `config_invalid`, `config_io`, `name_taken`,
+  `kept`, `kernel_refused`), and a network kept from the node's local
+  configuration reports its `name` (never the secret).
+- Mesh: `mesh.status` carries `features: ["mesh_legacy_keep"]` on Linux, so
+  the panel can tell an Agent that keeps the local legacy network.
+- Mesh: a legacy network the panel delivered and then stops delivering is
+  retired: its name goes into the kept-network record (`retired`, with
+  `delivered` tracking the names across restarts), the installer's local
+  copy is no longer kept or merged back, and the Agent logs once that the
+  installer's local copy is left in place and ignored. The Agent never
+  removes the installer's file (decommissioning is the operator's call), and
+  delivering the name again clears the retirement.
+
+### Changed
+
+- Mesh: the `kept` alert's `detail` is now only the network name.
+
 ### Fixed
 
 - Mesh: keeping the local legacy network of an installer-managed node now
@@ -28,6 +51,15 @@
   through open descriptors, and repairs the owner of an existing record. The
   docs now say that the panel's network running does not prove its secret, and
   how to restore the kept item.
+- Mesh: the record of the kept legacy network is written through a directory
+  handle (`os.OpenRoot`): the temporary file is created, owned, renamed and
+  synced inside the checked directory, so swapping the directory for a link
+  afterwards changes nothing (`bridged.json` uses the same function). Reading
+  or repairing a record that is a link, not a regular file or has more than
+  one hard link is refused as invalid. Two kept networks renamed in one round
+  never get the same id. When the kernel refuses the kept network, a panel
+  network of the same name that it held back is applied with the others, and
+  the degrade warning is logged once per distinct state, not every minute.
 
 ## 5.0.13 - 2026-11-29
 
