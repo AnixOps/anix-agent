@@ -135,6 +135,53 @@ func TestMeshSectionsGoOnlyToAKernelThatTakesThem(t *testing.T) {
 	}
 }
 
+func TestMeshRegionRequestGoesOnlyToAKernelThatTakesIt(t *testing.T) {
+	request := json.RawMessage(`{"id":"7","region":"eu","state":"pending","reason":"","reject_reason":""}`)
+	for _, test := range []struct {
+		features []string
+		sent     bool
+	}{
+		{[]string{meshFeature, meshNativeKeysFeature}, false},
+		{[]string{meshFeature, meshNativeKeysFeature, meshRegionProbeFeature}, false},
+		{[]string{meshFeature, meshNativeKeysFeature, meshRegionProbeFeature, meshRegionRequestStateFeature}, true},
+		// It needs the mesh itself.
+		{[]string{meshNativeKeysFeature, meshRegionRequestStateFeature}, false},
+	} {
+		api, server := newFakeAPI(t)
+		api.features = test.features
+		core := externalCore(t, server)
+		network := testMeshNetwork()
+		network.RegionRequest = request
+		err := core.ApplyMesh([]panel.MeshNetwork{network})
+		_ = core.Close()
+		if !slices.Contains(test.features, meshFeature) {
+			if !errors.Is(err, vCore.ErrMeshUnsupported) {
+				t.Fatalf("%v: err = %v", test.features, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent := api.mesh[0]["networks"].([]any)[0].(map[string]any)
+		got, ok := sent["region_request"]
+		if ok != test.sent {
+			t.Fatalf("%v: region_request sent %v in %v", test.features, ok, sent)
+		}
+		if ok && got.(map[string]any)["state"] != "pending" {
+			t.Fatalf("%v: region_request = %v", test.features, got)
+		}
+	}
+
+	// null is no request.
+	network := testMeshNetwork()
+	network.RegionRequest = json.RawMessage(`null`)
+	body := meshBody([]panel.MeshNetwork{network}, meshSections{nativeKeys: true, regionRequest: true})["networks"].([]map[string]any)[0]
+	if _, ok := body["region_request"]; ok {
+		t.Fatalf("null region_request sent: %v", body)
+	}
+}
+
 func TestMeshReplayFollowsTheKernelFeatures(t *testing.T) {
 	api, server := newFakeAPI(t)
 	api.features = []string{meshFeature, meshNativeKeysFeature}
