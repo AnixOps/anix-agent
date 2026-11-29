@@ -419,6 +419,8 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 		status.Features = append(status.Features, panel.MeshFeatureLegacyKeep)
 	}
 	status.Features = append(status.Features, panel.MeshFeatureHold)
+	// The kernel's own mesh capabilities, apart from the Agent's.
+	status.KernelFeatures = c.core.MeshKernelFeatures()
 	status.Held = onHold
 	if member == nil {
 		// A held node is assigned (the panel delivered a member), so

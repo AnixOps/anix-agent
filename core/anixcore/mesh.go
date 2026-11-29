@@ -6,11 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/AnixOps/anix-agent/v5/api/panel"
 	vCore "github.com/AnixOps/anix-agent/v5/core"
+	log "github.com/sirupsen/logrus"
 )
+
+// regionInfoDropLogged holds the ids of the networks whose region_info was
+// dropped for their kind, so it is logged once per network id.
+var regionInfoDropLogged sync.Map
 
 // The intranet mesh (anix-agent docs/mesh.md "Kernel interface"): anixcore
 // with the feature meshFeature runs the networks of PUT /v1/mesh, each a
@@ -43,6 +50,8 @@ const (
 	// region_request.
 	meshRegionRequestStateFeature = "mesh_region_request_state"
 	meshNativeKeysFeature         = "mesh_native_keys"
+	// meshRegionInfoFeature: a network's configuration takes region_info.
+	meshRegionInfoFeature = "mesh_region_info"
 )
 
 // meshTagPrefix starts the kernel tag of a mesh network.
@@ -63,6 +72,44 @@ func (c *Core) SetMeshRegion(region json.RawMessage) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.meshRegion = region
+}
+
+// MeshKernelFeatures implements vCore.MeshApplier. It is the list of the
+// last status answer, which is read again whenever the support is.
+func (c *Core) MeshKernelFeatures() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.client == nil {
+		return nil
+	}
+	list := c.client.meshFeatures.Load()
+	if list == nil {
+		return nil
+	}
+	return slices.Clone(*list)
+}
+
+// meshKernelFeatures are the mesh capabilities (mesh and mesh_*) among the
+// kernel's features, as it names them: deduplicated and sorted, an entry
+// longer than panel.MeshKernelFeatureLen bytes left out, at most
+// panel.MeshKernelFeaturesMax of them. It is nil when there are none.
+func meshKernelFeatures(features []string) []string {
+	var out []string
+	for _, name := range features {
+		if name != meshFeature && !strings.HasPrefix(name, meshFeature+"_") {
+			continue
+		}
+		if len(name) > panel.MeshKernelFeatureLen {
+			continue
+		}
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	if len(out) > panel.MeshKernelFeaturesMax {
+		out = out[:panel.MeshKernelFeaturesMax]
+	}
+	return out
 }
 
 // MeshNativeKeysSupported implements vCore.MeshApplier.
@@ -121,6 +168,7 @@ func (c *Core) putMesh() error {
 		hostGroups: c.client.meshHostGroups.Load(), externalBridge: c.client.meshExternalBridge.Load(),
 		nativeKeys: c.client.meshNativeKeys.Load(), paths: c.client.meshPaths.Load(),
 		regionRequest: c.client.meshRegionRequestState.Load(),
+		regionInfo:    c.client.meshRegionInfo.Load(),
 	})
 	// region goes only to a kernel that lists meshRegionProbeFeature: any
 	// other kernel refuses the whole body for it.
@@ -221,13 +269,13 @@ func (c *Core) DoneMeshRegionRequest(ctx context.Context, id string) error {
 
 // meshSections are the optional parts of a network the kernel takes.
 type meshSections struct {
-	dns, dnsResolver, hostGroups, externalBridge, nativeKeys, paths, regionRequest bool
+	dns, dnsResolver, hostGroups, externalBridge, nativeKeys, paths, regionRequest, regionInfo bool
 }
 
 // meshBody is the PUT /v1/mesh body of networks: each flat network of the
 // panel in the kernel's layered configuration, with dns, host_groups and
 // native_keys only when the kernel takes them (dns.resolver_address only
-// with mesh_resolver_address). routing.paths goes only with mesh_paths, else
+// with mesh_resolver_address, region_info only with mesh_region_info and only on a managed network). routing.paths goes only with mesh_paths, else
 // as an empty list (meshRouting). A network the kernel must
 // not run (MeshHold: a managed one on a kernel without native_keys, which
 // would run it open to any node, or one of an unknown kind) is left out
@@ -304,6 +352,19 @@ func meshBody(networks []panel.MeshNetwork, take meshSections) map[string]any {
 		// null is no request: left out, as an older kernel refuses the key.
 		if take.regionRequest && present(n.RegionRequest) {
 			config["region_request"] = n.RegionRequest
+		}
+		// region_info goes as the panel gave it, only to a kernel that
+		// lists mesh_region_info; null is none.
+		// Only a managed network (kind managed or unset) takes it: the
+		// kernel refuses a non-null region_info on any other kind, and
+		// with it the whole configuration.
+		if take.regionInfo && present(n.RegionInfo) {
+			if n.Kind == "" || n.Kind == panel.MeshKindManaged {
+				config["region_info"] = n.RegionInfo
+			} else if _, seen := regionInfoDropLogged.LoadOrStore(n.ID, true); !seen {
+				log.WithField("core", coreType).WithField("network", n.ID).WithField("kind", n.Kind).
+					Debug("dropping region_info: the kernel takes it only on a managed network")
+			}
 		}
 		out = append(out, config)
 	}

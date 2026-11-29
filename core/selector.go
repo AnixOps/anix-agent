@@ -312,6 +312,14 @@ func (s *Selector) MeshPathsSupported() bool {
 	return ok && a.MeshPathsSupported()
 }
 
+func (s *Selector) MeshKernelFeatures() []string {
+	a, ok := first[MeshApplier](s)
+	if !ok {
+		return nil
+	}
+	return a.MeshKernelFeatures()
+}
+
 func (s *Selector) MeshRegionProbeSupported() bool {
 	a, ok := first[MeshApplier](s)
 	return ok && a.MeshRegionProbeSupported()

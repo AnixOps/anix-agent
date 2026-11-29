@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -710,5 +712,121 @@ func TestMeshRegionProbeStatus(t *testing.T) {
 		if state.RegionProbe != nil {
 			t.Fatalf("region_probe = %s", state.RegionProbe)
 		}
+	}
+}
+
+// region_info goes in the network body only to a kernel that lists
+// mesh_region_info, and is read again with the kernel's status.
+func TestMeshRegionInfoGoesOnlyToAKernelThatTakesIt(t *testing.T) {
+	api, server := newFakeAPI(t)
+	api.features = []string{meshFeature, meshNativeKeysFeature}
+	core := externalCore(t, server)
+	t.Cleanup(func() { _ = core.Close() })
+	network := testMeshNetwork()
+	info := json.RawMessage(`{"code":"cn","directory":[{"code":"cn","subnet":"10.150.0.0/16"}],"border_addresses":["10.150.0.1"]}`)
+	network.RegionInfo = info
+	if err := core.ApplyMesh([]panel.MeshNetwork{network}); err != nil {
+		t.Fatal(err)
+	}
+	last := func() map[string]any {
+		return api.mesh[len(api.mesh)-1]["networks"].([]any)[0].(map[string]any)
+	}
+	if _, ok := last()["region_info"]; ok {
+		t.Fatalf("region_info sent to a kernel without the feature: %v", last())
+	}
+	api.features = append(api.features, meshRegionInfoFeature)
+	if err := core.client.status(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.replay(); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := json.Marshal(last()["region_info"])
+	var want, have any
+	_ = json.Unmarshal(info, &want)
+	_ = json.Unmarshal(got, &have)
+	if !reflect.DeepEqual(want, have) {
+		t.Fatalf("region_info = %s", got)
+	}
+	// null is none.
+	network.RegionInfo = json.RawMessage(`null`)
+	if err := core.ApplyMesh([]panel.MeshNetwork{network}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := last()["region_info"]; ok {
+		t.Fatal("null region_info sent")
+	}
+	// A kernel that loses the capability gets none.
+	network.RegionInfo = info
+	if err := core.ApplyMesh([]panel.MeshNetwork{network}); err != nil {
+		t.Fatal(err)
+	}
+	api.features = []string{meshFeature, meshNativeKeysFeature}
+	if err := core.client.status(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.replay(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := last()["region_info"]; ok {
+		t.Fatal("region_info replayed to a kernel without the feature")
+	}
+}
+
+// region_info goes only on a managed network: a legacy one drops it, and the
+// managed one beside it keeps it.
+func TestMeshRegionInfoOnlyOnManagedNetworks(t *testing.T) {
+	info := json.RawMessage(`{"code":"cn","directory":[],"border_addresses":[]}`)
+	managed := testMeshNetwork()
+	managed.ID, managed.Kind, managed.RegionInfo = "cn", panel.MeshKindManaged, info
+	legacy := testMeshNetwork()
+	legacy.ID, legacy.Kind, legacy.RegionInfo = "old", panel.MeshKindLegacy, info
+	unset := testMeshNetwork()
+	unset.ID, unset.Kind, unset.RegionInfo = "dflt", "", info
+	body := meshBody([]panel.MeshNetwork{managed, legacy, unset}, meshSections{nativeKeys: true, regionInfo: true})["networks"].([]map[string]any)
+	if len(body) != 3 {
+		t.Fatalf("networks = %d", len(body))
+	}
+	if _, ok := body[0]["region_info"]; !ok {
+		t.Fatalf("managed network lost region_info: %v", body[0])
+	}
+	if _, ok := body[1]["region_info"]; ok {
+		t.Fatalf("legacy network sent region_info: %v", body[1])
+	}
+	if _, ok := body[2]["region_info"]; !ok {
+		t.Fatalf("network of no kind lost region_info: %v", body[2])
+	}
+}
+
+// The kernel's mesh features are kept apart from the others, verbatim,
+// deduplicated, sorted and bounded.
+func TestMeshKernelFeatures(t *testing.T) {
+	api, server := newFakeAPI(t)
+	api.features = []string{"user_limits", meshRegionInfoFeature, meshFeature, meshDNSFeature, meshFeature, "block_rules"}
+	core := externalCore(t, server)
+	t.Cleanup(func() { _ = core.Close() })
+	want := []string{meshFeature, meshDNSFeature, meshRegionInfoFeature}
+	if got := core.MeshKernelFeatures(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("kernel features = %v, want %v", got, want)
+	}
+	// A refresh replaces the list.
+	api.features = []string{meshFeature}
+	if err := core.client.status(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := core.MeshKernelFeatures(); !reflect.DeepEqual(got, []string{meshFeature}) {
+		t.Fatalf("kernel features = %v", got)
+	}
+	var many []string
+	for i := 0; i < 100; i++ {
+		many = append(many, fmt.Sprintf("mesh_x%03d", i))
+	}
+	many = append(many, "mesh_"+strings.Repeat("a", 60))
+	got := meshKernelFeatures(many)
+	if len(got) != panel.MeshKernelFeaturesMax || got[0] != "mesh_x000" {
+		t.Fatalf("bounded = %d entries, first %q", len(got), got[0])
+	}
+	if got := meshKernelFeatures([]string{"user_limits"}); got != nil {
+		t.Fatalf("non-mesh features = %v", got)
 	}
 }
