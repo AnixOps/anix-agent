@@ -94,6 +94,10 @@ type MeshApplier interface {
 	// MeshPathsSupported tells whether it applies a network's
 	// routing.paths (feature mesh_paths).
 	MeshPathsSupported() bool
+	// MeshKernelFeatures are the mesh capabilities (mesh, mesh_*) the
+	// kernel lists, bounded, deduplicated and sorted; nil when it lists
+	// none or is not running.
+	MeshKernelFeatures() []string
 	// MeshRegionProbeSupported tells whether it takes the top-level region
 	// of its mesh configuration and answers region_probe (feature
 	// mesh_region_probe).

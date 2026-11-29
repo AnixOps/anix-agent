@@ -4,6 +4,13 @@
 
 ### Added
 
+- Mesh: a network's `region_info` from the panel is passed to the kernel
+  verbatim, only when the kernel lists `mesh_region_info` and only on a
+  managed network (otherwise it is dropped, as the kernel refuses unknown
+  fields and a non-null `region_info` on a legacy network). `mesh.status` carries
+  `kernel_features`, the kernel's `mesh` and `mesh_*` capabilities
+  (deduplicated, sorted, at most 64 entries of 64 bytes), kept apart from
+  the Agent's own `features`.
 - Mesh: the panel may send `"hold": true` in the member `mesh` (only to an
   Agent that lists `mesh_hold`): the Agent keeps the networks it runs and
   ignores that delivery's networks, region and takeover, and `mesh.status`

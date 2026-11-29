@@ -52,6 +52,7 @@
 - `dns`（内网域名，R28）与 `host_groups`（宿主组，R21、R25；网关以实例 ID 指定）由面板始终下发。内核拒绝未知字段，
   所以 Agent 只把本机内核支持的节交给内核：`features` 有 `mesh_dns`（内核 0.3 起）才带 `dns`（另有 `mesh_resolver_address` 才保留其中的 `resolver_address`，否则只去掉这一项），有 `mesh_host_groups`
   （内核 0.4 起）才带 `host_groups`，有 `mesh_external_bridge`（内核 0.4 起）才带 `external_bridge`（桥接节点才有此节）；值为 `null` 视同未下发；没有 `mesh_paths`（内核 0.5 起）时把非空的 `routing.paths` 列表置为 `[]`，有则原样下发；`paths` 不是列表时一律原样下发，新旧内核同样拒绝。内核升级重启后，Agent 按新的 `features` 重新发送，补上新支持的节。
+- `region_info`（地区显示信息；`null` 或 `{code, directory, border_addresses}`）与 `dns`、`host_groups` 同级，属于每个网络，Agent 原样透传，不解释其字段。只有内核 `features` 列出 `mesh_region_info` 时才放进 `PUT /v1/mesh` 的网络，否则丢弃（内核拒绝未知字段，带它会使整份配置被拒）；只有 `managed`（或未写 `kind`）的网络才带它：内核对 `legacy` 网络带非 `null` 的 `region_info` 会拒绝整份配置，所以其他 `kind` 一律丢弃，并按网络 ID 记一次 Debug 日志；值为 `null` 视同未下发。内核重启后的重发按重新读取的 `features` 决定。
 - 一个 Agent 进程里由第一个带内核的节点驱动组网（内核只运行一套网络）。
 
 ## 内核接口（需内核提供）
@@ -82,6 +83,7 @@
 | `mesh_region_requests` | `GET /v1/mesh` 带 `region_requests`，并有 `DELETE /v1/mesh/region_requests/{id}` | 0.4 |
 | `mesh_region_probe` | `PUT /v1/mesh` 接受顶层 `region`，`GET /v1/mesh` 带 `region_probe` | 0.4 |
 | `mesh_region_request_state` | 网络配置接受 `region_request`（本机迁区申请的状态，面板只在本机所在区域网络下发）；申请待批时内核不给迁区建议 | 0.4 |
+| `mesh_region_info` | 网络配置接受 `region_info`（地区显示信息，只用于显示，不改变路由与访问控制） | 0.4（规划中） |
 | `mesh_native_keys` | 网络配置的 `network` 层接受 `native_keys`，`GET /v1/mesh` 带 `static_keys` | 0.3 |
 
 `region` 取自面板配置 `mesh` 成员中与 `networks` 同级的 `region`，Agent 原样放进 `PUT /v1/mesh` 的顶层（内核重启后的重发同样），不解释其字段，
@@ -122,6 +124,8 @@ Agent 把它转成同码的告警上报，不上报 `failure` 本身。
 ```
 
 顶层 `platform` 是节点的操作系统，取 Go 的 `runtime.GOOS`（`linux`、`windows`、`darwin` 等），由 Agent 自己填写，内核给出的值不会覆盖它；面板据此判断哪些节点可以桥接旧网。
+
+顶层 `kernel_features` 是本机内核的组网能力名单（字符串数组，没有时省略）：取自内核 `GET /v1/status` 的 `features` 中的 `mesh` 与 `mesh_*`，名字原样给出，去重后排序，最多 64 项、每项最多 64 字节（更长的项丢弃）；它与下面的 `features` 分开，内核的能力从不并入 `features`。内核每次重新读取 `features`（启动、重启）时一并刷新，不另设轮询；面板据此判断内核是否支持 `mesh_region_info` 等。
 
 顶层 `features` 是 Agent 的能力名单（字符串数组，没有能力时省略）；目前有 `mesh_legacy_keep`（仅 Linux：Agent 保留本机旧网并撤下面板不再下发的旧网，见「保留本机旧网」）和 `mesh_hold`（所有平台：Agent 认成员的 `hold`）。该名单由 Agent 自己填写，等待分配的上报也带它；`mesh_hold` 在所有上报 `mesh.status` 的平台上都有，`mesh_legacy_keep` 仅在 Agent 保留本机旧网时有。
 

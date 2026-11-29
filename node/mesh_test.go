@@ -52,8 +52,10 @@ type fakeMesh struct {
 	// regionProbe: the kernel lists mesh_region_probe; probe is its
 	// region_probe, region the region it was given last.
 	regionProbe bool
-	probe       json.RawMessage
-	region      json.RawMessage
+	// kernelFeatures are the mesh capabilities the kernel lists.
+	kernelFeatures []string
+	probe          json.RawMessage
+	region         json.RawMessage
 }
 
 func (f *fakeMesh) MeshSupported() bool { return f.supported }
@@ -63,6 +65,8 @@ func (f *fakeMesh) MeshNativeKeysSupported() bool { return f.supported && !f.noN
 func (f *fakeMesh) MeshExternalBridgeSupported() bool { return f.supported && f.externalBridge }
 
 func (f *fakeMesh) MeshPathsSupported() bool { return f.supported && f.paths }
+
+func (f *fakeMesh) MeshKernelFeatures() []string { return f.kernelFeatures }
 
 func (f *fakeMesh) MeshRegionProbeSupported() bool { return f.supported && f.regionProbe }
 
@@ -1242,5 +1246,35 @@ func TestMeshDoesNotReapplyTheSameMemberAfterAHold(t *testing.T) {
 	status, _, _ := c.status(context.Background())
 	if status.Held || len(status.Networks) != 1 || !status.Networks[0].Running {
 		t.Fatalf("status = %+v", status)
+	}
+}
+
+// The kernel's mesh capabilities are reported as kernel_features, apart
+// from the Agent's own features.
+func TestMeshStatusKernelFeaturesStayApartFromFeatures(t *testing.T) {
+	kernel := &fakeMesh{supported: true, kernelFeatures: []string{"mesh", "mesh_dns", "mesh_region_info"}}
+	c := testMeshComponent(t, kernel, nil)
+	if err := c.apply(meshSnapshot(meshHoldMember)); err != nil {
+		t.Fatal(err)
+	}
+	status, _, _ := c.status(context.Background())
+	if !reflect.DeepEqual(status.KernelFeatures, []string{"mesh", "mesh_dns", "mesh_region_info"}) {
+		t.Fatalf("kernel_features = %v", status.KernelFeatures)
+	}
+	if !reflect.DeepEqual(status.Features, meshFeaturesWant()) {
+		t.Fatalf("features = %v", status.Features)
+	}
+	body, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `"kernel_features":["mesh","mesh_dns","mesh_region_info"]`) {
+		t.Fatalf("status = %s", body)
+	}
+	// None: the key is left out.
+	kernel.kernelFeatures = nil
+	status, _, _ = c.status(context.Background())
+	if body, _ := json.Marshal(status); strings.Contains(string(body), "kernel_features") {
+		t.Fatalf("status = %s", body)
 	}
 }

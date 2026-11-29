@@ -68,6 +68,11 @@ type MeshNetwork struct {
 	// only to a kernel that takes it, which then holds back its region
 	// change suggestion while the request is pending.
 	RegionRequest json.RawMessage `json:"region_request,omitempty"`
+	// RegionInfo is the region display information (null, or code,
+	// directory and border_addresses); the Agent passes it on verbatim,
+	// only to a kernel that lists mesh_region_info, which would refuse the
+	// whole configuration for an unknown field.
+	RegionInfo json.RawMessage `json:"region_info,omitempty"`
 	// Layered is a network kept from the node's local configuration: the
 	// kernel's layered configuration, sent as it is under the tag of ID.
 	// It never comes from the panel, and the flat fields above are then
@@ -200,6 +205,11 @@ type MeshStatus struct {
 	// Features are the capabilities of this Agent, by name; left out when
 	// it has none.
 	Features []string `json:"features,omitempty"`
+	// KernelFeatures are the mesh capabilities the kernel lists in its
+	// status (mesh and mesh_*), as the kernel names them: deduplicated,
+	// sorted, at most MeshKernelFeaturesMax of MeshKernelFeatureLen bytes
+	// each. They are never part of Features; left out when there are none.
+	KernelFeatures []string `json:"kernel_features,omitempty"`
 	// Held: the Agent honours a delivery with hold and keeps the networks
 	// it ran before; left out otherwise.
 	Held bool `json:"held,omitempty"`
@@ -208,6 +218,12 @@ type MeshStatus struct {
 // MeshFeatureLegacyKeep: the Agent keeps a node's local legacy network and
 // retires one the panel stops delivering.
 const MeshFeatureLegacyKeep = "mesh_legacy_keep"
+
+// Bounds of MeshStatus.KernelFeatures: entries, and bytes of one entry.
+const (
+	MeshKernelFeaturesMax = 64
+	MeshKernelFeatureLen  = 64
+)
 
 // MeshFeatureHold: the Agent honours a member with hold (every platform).
 const MeshFeatureHold = "mesh_hold"
