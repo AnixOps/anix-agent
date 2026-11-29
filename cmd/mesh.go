@@ -3,18 +3,22 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/AnixOps/anix-agent/v5/api/panel"
+	"github.com/AnixOps/anix-agent/v5/common/layout"
 	"github.com/AnixOps/anix-agent/v5/mesh"
 )
 
 // `anix-agent mesh takeover` and `anix-agent mesh restore` (docs/mesh.md):
 // as root, stop the node's existing mesh program so the Agent's networks
-// can start, and bring it back. The names come from the deployment, on the
+// can start, and bring it back. The takeover first keeps the node's local
+// legacy network for the Agent. The names come from the deployment, on the
 // command line.
 
 func init() {
@@ -31,8 +35,31 @@ func init() {
 			if err := (&panel.Mesh{Takeover: &spec}).Validate(); err != nil {
 				return err
 			}
+			// The standalone installer, when installed, is taken over too.
+			if mesh.InstallerInstalled(nil) {
+				if added, changed := mesh.WithInstaller(&spec); changed {
+					spec = *added
+					fmt.Fprintf(cmd.OutOrStdout(), "The standalone installer is installed: also taking over %s and process %s.\n",
+						mesh.InstallerService, mesh.InstallerProcess)
+				}
+			}
 			if spec.Empty() {
 				return errors.New("name the program with --service or --process")
+			}
+			// Keep the local legacy network for the Agent before anything
+			// is stopped: it cannot be read once the program is gone, and
+			// the Agent does not run as root. A file that cannot be used
+			// stops the takeover; fix it first.
+			record := filepath.Join(layout.StateDir, "mesh", "legacy-kept.json")
+			if err := mesh.KeepLegacy(mesh.LegacySource, record, nil); err != nil {
+				return fmt.Errorf("keep the local legacy network (nothing was stopped): %w", err)
+			}
+			kept, err := mesh.LoadLegacyRecord(record)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("the record of kept legacy networks (nothing was stopped): %w", err)
+			}
+			for _, item := range kept {
+				fmt.Fprintf(cmd.OutOrStdout(), "Kept the local legacy network %s for the Agent.\n", item.Name)
 			}
 			result := (&mesh.Takeover{}).Stop(&spec)
 			if !result.Found {

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Fixed
+
+- Mesh: keeping the local legacy network of an installer-managed node now
+  works on real nodes. The standalone installer's `mesh.json` is read as the
+  kernel's layered configuration (no `type`/`tag` needed), kept whole, so
+  `hostname`, `mtu` and `relay` survive, and sent as it is. `anix-agent mesh
+  takeover` (root) reads it before stopping anything and writes
+  `mesh/legacy-kept.json` for the non-root Agent; a source it cannot use stops
+  the takeover. A local configuration the Agent cannot use no longer holds
+  the mesh back: the panel's networks are applied, each with the alert
+  `legacy_network_unmanaged` and a fixed detail by cause (permission, invalid,
+  other). A kept network is replaced only by a panel `legacy` network of the
+  same name, and leaves the record once the kernel runs that one; a panel
+  network that clashes with it by name or id is not applied and says so. The
+  kept network keeps its stored id, its alert names it, and a kernel refusal
+  is reported with a fixed text. The installed standalone installer's service
+  and process are always part of the takeover check.
+
 ## 5.0.13 - 2026-11-29
 
 ### Added

@@ -1,62 +1,85 @@
 package node
 
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
-	"os"
+	"io/fs"
 	"path/filepath"
 	"runtime"
-	"strconv"
 
 	"github.com/AnixOps/anix-agent/v5/api/panel"
 	"github.com/AnixOps/anix-agent/v5/common/layout"
+	"github.com/AnixOps/anix-agent/v5/mesh"
 )
 
 // The local legacy network (docs/mesh.md): a node the standalone installer
-// took over holds its legacy network in a local configuration file. Before
-// its first apply the Agent reads that file once; a legacy network the
-// panel does not deliver is kept in a record of the Agent's own and
+// took over holds its legacy network in a local configuration file. It is
+// read once, as root (`anix-agent mesh takeover`, or an Agent running as
+// root), into a record in the Agent's state directory that the Agent reads;
+// a legacy network the panel does not deliver is kept in that record and
 // submitted together with the panel's networks, so the switch to the Agent
-// never drops it silently. A panel network of the same name replaces it.
-
-// defaultLegacySource is the standalone installer's configuration.
-const defaultLegacySource = "/etc/anixops-mesh/mesh.json"
-
-// legacySourceLimit bounds the local configuration that is read.
-const legacySourceLimit = 1 << 20
-
-// legacyPreferredID is the id a kept network gets, unless a panel network
-// has it.
-const legacyPreferredID = "legacy-local"
+// never drops it silently. A panel legacy network of the same name replaces
+// it once the kernel runs that one. Nothing here holds the panel's networks
+// back: a local configuration that cannot be used is reported as an alert.
 
 // legacyKeeping: the standalone installer's configuration exists on Linux only.
 var legacyKeeping = runtime.GOOS == "linux"
 
-// errLegacyUnreadable holds the mesh back while the local configuration
-// cannot be read: applying only the panel's networks would drop the local
-// one.
-var errLegacyUnreadable = errors.New("the local mesh configuration could not be read")
+// The alert details of the legacy network (fixed texts, no paths or values).
+const (
+	legacyDetailPermission = "the local legacy configuration cannot be read by the Agent; run anix-agent mesh takeover as root"
+	legacyDetailInvalid    = "the local legacy configuration is invalid; the legacy network is not kept"
+	legacyDetailIO         = "the local legacy configuration could not be read; retrying"
+	legacyDetailNameTaken  = "a local legacy network has this name; the panel's network is not applied"
+	legacyDetailIDTaken    = "id is used by a local legacy network"
+)
 
-// legacyDetailUnreadable is the alert detail while it cannot be read.
-const legacyDetailUnreadable = "local configuration unreadable"
+// errKernelRefusedKept is what the report says when the kernel refuses a
+// list that holds a kept network: the kernel's text stays in the log.
+var errKernelRefusedKept = errors.New("the kernel refused the mesh configuration; see the Agent log")
 
-// legacyDetailKept is the alert detail of a kept network.
-const legacyDetailKept = "kept from the local installer configuration; the panel does not deliver this legacy network"
+// legacyKeptDetail is the alert detail of the kept network name.
+func legacyKeptDetail(name string) string {
+	return "kept from the local installer configuration: legacy network " + name + " is not delivered by the panel"
+}
 
-// legacyRecord is the file legacyFile holds. Its existence means the local
-// configuration was scanned; the list may be empty.
-type legacyRecord struct {
-	Version  int                 `json:"version"`
-	Networks []panel.MeshNetwork `json:"networks"`
+// legacyErrorDetail is the alert detail for why the local configuration
+// cannot be used.
+func legacyErrorDetail(err error) string {
+	switch {
+	case errors.Is(err, mesh.ErrLegacyPermission), errors.Is(err, fs.ErrPermission):
+		return legacyDetailPermission
+	case errors.Is(err, mesh.ErrLegacyInvalid):
+		return legacyDetailInvalid
+	}
+	return legacyDetailIO
+}
+
+// legacyPlan is what mergeLegacy decided.
+type legacyPlan struct {
+	// submit are the networks for the kernel (before MeshHold); report the
+	// networks the status covers.
+	submit, report []panel.MeshNetwork
+	// kept counts the kept networks in submit; keptIDs are those the report
+	// carries, by id.
+	kept    int
+	keptIDs map[string]bool
+	// dropped are the panel networks not given to the kernel for a kept one
+	// (by id, with the alert detail).
+	dropped map[string]string
+	// replaced are the kept networks a panel network replaces (kept name to
+	// the panel network's id), which stay in the record until the kernel
+	// runs the panel's.
+	replaced map[string]string
+	// alert is the detail raised on every panel network while the local
+	// configuration cannot be used; empty for none.
+	alert string
 }
 
 func (c *meshComponent) legacySourceFile() string {
 	if c.legacySource != "" {
 		return c.legacySource
 	}
-	return defaultLegacySource
+	return mesh.LegacySource
 }
 
 func (c *meshComponent) legacyFile() string {
@@ -66,204 +89,158 @@ func (c *meshComponent) legacyFile() string {
 	return filepath.Join(layout.StateDir, "mesh", "legacy-kept.json")
 }
 
-// mergeLegacy answers the networks to submit: the panel's, then each kept
-// local network the panel does not deliver by name, with the ids of the
-// kept ones. A kept network the panel now delivers leaves the record for
-// good. The panel's slice is never changed. On an error the networks are
-// the panel's, to report but not to apply.
-func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) ([]panel.MeshNetwork, map[string]bool, error) {
+// mergeLegacy answers the networks to submit and report: the panel's, and
+// each kept local network. A kept network is replaced by a panel network of
+// its name that is a legacy one the kernel may run (it then stays in the
+// record until the kernel runs the panel's); a panel network of its name
+// otherwise, or of its id, is not submitted. A local configuration that
+// cannot be used holds nothing back: the plan is the panel's networks and
+// an alert for each. The panel's slice is never changed.
+func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) legacyPlan {
+	plan := legacyPlan{submit: panelNetworks, report: panelNetworks}
 	if !legacyKeeping {
-		return panelNetworks, nil, nil
+		return plan
 	}
-	kept, err := c.loadLegacy()
+	items, err := c.loadKept(panelNetworks)
 	if err != nil {
+		plan.alert = legacyErrorDetail(err)
 		if text := err.Error(); text != c.legacyWarned {
 			c.legacyWarned = text
-			c.logger().WithError(err).Warn("Holding the mesh back: the local mesh configuration cannot be used")
+			c.logger().WithError(err).Warn("The local legacy network is not kept: the local configuration cannot be used")
 		}
-		return panelNetworks, nil, errLegacyUnreadable
+		return plan
 	}
 	c.legacyWarned = ""
-	names := make(map[string]bool, len(panelNetworks))
-	ids := make(map[string]bool, len(panelNetworks))
+	if len(items) == 0 {
+		return plan
+	}
+	nativeKeys := c.core.MeshNativeKeysSupported()
+	byName := make(map[string]panel.MeshNetwork, len(panelNetworks))
+	byID := make(map[string]bool, len(panelNetworks))
 	for _, network := range panelNetworks {
-		names[network.Name] = true
-		ids[network.ID] = true
+		byName[network.Name] = network
+		byID[network.ID] = true
 	}
-	var rest []panel.MeshNetwork
-	for _, item := range kept {
-		if !names[item.Name] {
-			rest = append(rest, item)
-		}
-	}
-	if len(rest) != len(kept) {
-		if err := c.writeLegacy(rest); err != nil {
-			c.logger().WithError(err).Warn("Cannot update the record of the kept local mesh networks")
-		} else {
-			c.logger().Info("The panel delivers a kept local mesh network now; the panel's replaces it")
-		}
-	}
-	if len(rest) == 0 {
-		return panelNetworks, nil, nil
-	}
-	merged := append(make([]panel.MeshNetwork, 0, len(panelNetworks)+len(rest)), panelNetworks...)
-	keptIDs := make(map[string]bool, len(rest))
-	for _, item := range rest {
-		if names[item.Name] {
+	plan.keptIDs, plan.dropped, plan.replaced = map[string]bool{}, map[string]string{}, map[string]string{}
+	var keptNetworks []panel.MeshNetwork
+	for _, item := range items {
+		same, named := byName[item.Name]
+		if named && same.Kind == panel.MeshKindLegacy && !holdNow(same, nativeKeys) {
+			plan.replaced[item.Name] = same.ID
 			continue
 		}
-		names[item.Name] = true
-		item.ID = freeLegacyID(item.ID, ids)
-		ids[item.ID] = true
-		keptIDs[item.ID] = true
-		merged = append(merged, item)
-	}
-	return merged, keptIDs, nil
-}
-
-// freeLegacyID is id, or id-2, id-3, ... the first one not in used.
-func freeLegacyID(id string, used map[string]bool) string {
-	if !used[id] {
-		return id
-	}
-	for n := 2; ; n++ {
-		if candidate := id + "-" + strconv.Itoa(n); !used[candidate] {
-			return candidate
+		network := panel.MeshNetwork{ID: item.ID, Name: item.Name, Kind: panel.MeshKindLegacy, Layered: item.Config}
+		keptNetworks = append(keptNetworks, network)
+		if named {
+			plan.dropped[same.ID] = legacyDetailNameTaken
 		}
-	}
-}
-
-// loadLegacy reads the record, scanning the local configuration first when
-// there is none. Any failure leaves the record as it was.
-func (c *meshComponent) loadLegacy() ([]panel.MeshNetwork, error) {
-	data, err := os.ReadFile(c.legacyFile()) // #nosec G304 -- the Agent's own state file.
-	switch {
-	case err == nil:
-		var record legacyRecord
-		if err := json.Unmarshal(data, &record); err != nil {
-			return nil, fmt.Errorf("decode the record of kept mesh networks: %w", err)
-		}
-		for _, item := range record.Networks {
-			if err := item.Check(); err != nil {
-				return nil, fmt.Errorf("the record of kept mesh networks: %w", err)
+		if byID[item.ID] {
+			// The panel's network of this id is the one held: the kept
+			// one keeps its stored id.
+			if _, done := plan.dropped[item.ID]; !done {
+				plan.dropped[item.ID] = legacyDetailIDTaken
 			}
+			continue
 		}
-		return record.Networks, nil
-	case !os.IsNotExist(err):
-		return nil, err
+		plan.keptIDs[item.ID] = true
 	}
-	kept, err := c.scanLegacy()
-	if err != nil {
-		return nil, err
+	if len(keptNetworks) == 0 && len(plan.dropped) == 0 {
+		return plan
 	}
-	if err := c.writeLegacy(kept); err != nil {
-		c.logger().WithError(err).Warn("Cannot record the kept local mesh networks")
+	plan.submit = make([]panel.MeshNetwork, 0, len(panelNetworks)+len(keptNetworks))
+	for _, network := range panelNetworks {
+		if _, drop := plan.dropped[network.ID]; !drop {
+			plan.submit = append(plan.submit, network)
+		}
 	}
-	return kept, nil
+	plan.submit = append(plan.submit, keptNetworks...)
+	plan.kept = len(keptNetworks)
+	plan.report = append(make([]panel.MeshNetwork, 0, len(panelNetworks)+len(keptNetworks)), panelNetworks...)
+	for _, network := range keptNetworks {
+		if plan.keptIDs[network.ID] {
+			plan.report = append(plan.report, network)
+		}
+	}
+	return plan
 }
 
-// scanLegacy reads the local configuration: nil for none or a network that
-// is not a legacy one, else that network.
-func (c *meshComponent) scanLegacy() ([]panel.MeshNetwork, error) {
-	path := c.legacySourceFile()
-	file, err := os.Open(path) // #nosec G304 -- the standalone installer's configuration.
-	if os.IsNotExist(err) {
+// loadKept reads the record, keeping the local configuration into one
+// first when there is none. Any failure leaves the record as it was: none
+// is written for a configuration that cannot be used, so a later fix or
+// `anix-agent mesh takeover` as root can still keep it.
+func (c *meshComponent) loadKept(panelNetworks []panel.MeshNetwork) ([]mesh.KeptLegacy, error) {
+	c.legacyMu.Lock()
+	defer c.legacyMu.Unlock()
+	path := c.legacyFile()
+	items, err := mesh.LoadLegacyRecord(path)
+	if err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return items, err
+	}
+	used := make(map[string]bool, len(panelNetworks))
+	for _, network := range panelNetworks {
+		used[network.ID] = true
+	}
+	keep := c.legacyKeep
+	if keep == nil {
+		keep = mesh.KeepLegacy
+	}
+	if err := keep(c.legacySourceFile(), path, used); err != nil {
+		return nil, err
+	}
+	items, err = mesh.LoadLegacyRecord(path)
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, legacySourceLimit+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > legacySourceLimit {
-		return nil, fmt.Errorf("%s is larger than %d bytes", path, legacySourceLimit)
-	}
-	item, err := legacyFromLayered(data)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	if item == nil {
-		return nil, nil
-	}
-	return []panel.MeshNetwork{*item}, nil
+	return items, err
 }
 
-// layeredMesh is the kernel's layered mesh configuration (config_version 1),
-// the inverse of what the kernel interface sends.
-type layeredMesh struct {
-	Type          string `json:"type"`
-	ConfigVersion int    `json:"config_version"`
-	Network       struct {
-		Name       string `json:"name"`
-		Secret     string `json:"secret"`
-		SecureMode bool   `json:"secure_mode"`
-		Cipher     string `json:"cipher"`
-		Kind       string `json:"kind"`
-	} `json:"network"`
-	Node struct {
-		Address   string          `json:"address"`
-		AddressV6 string          `json:"address_v6"`
-		Role      string          `json:"role"`
-		Listen    json.RawMessage `json:"listen"`
-	} `json:"node"`
-	Peers          json.RawMessage `json:"peers"`
-	Subnets        json.RawMessage `json:"subnets"`
-	Routing        json.RawMessage `json:"routing"`
-	DNS            json.RawMessage `json:"dns"`
-	HostGroups     json.RawMessage `json:"host_groups"`
-	ExternalBridge json.RawMessage `json:"external_bridge"`
+// finishReplaced removes from the record the kept networks whose
+// replacement the kernel runs now (running, by id), once.
+func (c *meshComponent) finishReplaced(running map[string]panel.MeshNetworkStatus) {
+	c.mu.Lock()
+	claimed := map[string]string{}
+	for name, id := range c.replaced {
+		if running[id].Running {
+			claimed[name] = id
+			delete(c.replaced, name)
+		}
+	}
+	c.mu.Unlock()
+	if len(claimed) == 0 {
+		return
+	}
+	err := c.dropKept(claimed)
+	if err == nil {
+		c.logger().Info("The panel's legacy network runs; it replaces the kept local one")
+		return
+	}
+	c.logger().WithError(err).Warn("Cannot update the record of the kept local legacy networks")
+	c.mu.Lock()
+	for name, id := range claimed {
+		if _, taken := c.replaced[name]; !taken {
+			c.replaced[name] = id
+		}
+	}
+	c.mu.Unlock()
 }
 
-// legacyFromLayered converts a layered configuration into a flat network.
-// Only an explicit legacy kind is kept (nil otherwise); native_keys and the
-// region request are not taken. The kept network is invalid when it lacks a
-// name, secret or address.
-func legacyFromLayered(data []byte) (*panel.MeshNetwork, error) {
-	var in layeredMesh
-	if err := json.Unmarshal(data, &in); err != nil {
-		return nil, fmt.Errorf("decode the mesh configuration: %w", err)
-	}
-	if in.Type != "mesh" {
-		return nil, errors.New("not a mesh configuration")
-	}
-	if in.Network.Kind != panel.MeshKindLegacy {
-		return nil, nil
-	}
-	out := panel.MeshNetwork{
-		ID: legacyPreferredID, Name: in.Network.Name, Secret: in.Network.Secret,
-		SecureMode: in.Network.SecureMode, Cipher: in.Network.Cipher, Kind: panel.MeshKindLegacy,
-		Address: in.Node.Address, AddressV6: in.Node.AddressV6, Role: in.Node.Role,
-		Listen: layeredSection(in.Node.Listen), Peers: layeredSection(in.Peers),
-		Subnets: layeredSection(in.Subnets), Routing: layeredSection(in.Routing),
-		DNS: layeredSection(in.DNS), HostGroups: layeredSection(in.HostGroups),
-		ExternalBridge: layeredSection(in.ExternalBridge),
-	}
-	if err := out.Check(); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-// layeredSection drops a section that is empty or null.
-func layeredSection(raw json.RawMessage) json.RawMessage {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil
-	}
-	return raw
-}
-
-// writeLegacy writes the record, an empty list included: the file marks
-// the local configuration as scanned.
-func (c *meshComponent) writeLegacy(networks []panel.MeshNetwork) error {
-	if networks == nil {
-		networks = []panel.MeshNetwork{}
-	}
-	data, err := json.Marshal(legacyRecord{Version: 1, Networks: networks})
+// dropKept removes the kept networks named in names from the record.
+func (c *meshComponent) dropKept(names map[string]string) error {
+	c.legacyMu.Lock()
+	defer c.legacyMu.Unlock()
+	path := c.legacyFile()
+	items, err := mesh.LoadLegacyRecord(path)
 	if err != nil {
 		return err
 	}
-	return writeAtomic(c.legacyFile(), ".legacy-kept-*.json", data)
+	rest := make([]mesh.KeptLegacy, 0, len(items))
+	for _, item := range items {
+		if _, gone := names[item.Name]; !gone {
+			rest = append(rest, item)
+		}
+	}
+	if len(rest) == len(items) {
+		return nil
+	}
+	return mesh.WriteLegacyRecord(path, rest)
 }
