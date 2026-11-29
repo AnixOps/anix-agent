@@ -464,25 +464,6 @@ func TestWriteAtomicLeavesOnlyTheFile(t *testing.T) {
 	}
 }
 
-func TestRemoveRetiredSource(t *testing.T) {
-	source := writeSource(t, legacySourceJSON)
-	if name, err := RemoveRetiredSource(source, []string{"other"}); err != nil || name != "" {
-		t.Fatalf("other: %q, %v", name, err)
-	}
-	if _, err := os.Stat(source); err != nil {
-		t.Fatalf("source: %v", err)
-	}
-	if name, err := RemoveRetiredSource(source, []string{"office"}); err != nil || name != "office" {
-		t.Fatalf("office: %q, %v", name, err)
-	}
-	if _, err := os.Stat(source); !os.IsNotExist(err) {
-		t.Fatalf("source remains: %v", err)
-	}
-	if name, err := RemoveRetiredSource(source, []string{"office"}); err != nil || name != "" {
-		t.Fatalf("absent: %q, %v", name, err)
-	}
-}
-
 func TestLegacyStateKeepsRetiredAndDeliveredNames(t *testing.T) {
 	record := filepath.Join(t.TempDir(), "mesh", "legacy-kept.json")
 	state := LegacyState{Retired: []string{"b", "a", "b", ""}, Delivered: []string{"z"}}

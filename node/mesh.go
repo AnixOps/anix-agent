@@ -80,13 +80,11 @@ type meshComponent struct {
 	legacyMu       sync.Mutex
 	// delivered are the names of the panel's legacy networks as last
 	// applied (nil before the first), retiredHandled the retired names
-	// whose installer file was dealt with; legacyRoot tells whether the
-	// Agent runs as root (nil is mesh.RunningAsRoot). All under legacyMu.
+	// that were logged as retired. Both under legacyMu.
 	delivered      []string
 	retiredHandled map[string]bool
 	// trackLimitWarned: the warning for more than 64 legacy names was logged.
 	trackLimitWarned bool
-	legacyRoot       func() bool
 	// merged are the networks the status covers (the panel's and the kept
 	// local ones), keptIDs the ids of the kept ones; dropped the panel
 	// networks not given to the kernel for a kept one (by id, with the

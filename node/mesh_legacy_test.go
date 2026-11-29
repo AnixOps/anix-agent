@@ -701,7 +701,6 @@ func TestMeshLegacyDeliveredThenRemovedIsRetired(t *testing.T) {
 	requireLegacyKeeping(t)
 	kernel := &fakeMesh{supported: true}
 	c := testMeshComponent(t, kernel, nil)
-	c.legacyRoot = func() bool { return false }
 	if err := c.apply(meshSnapshot(legacyMemberKind("pl", "office", "legacy"))); err != nil {
 		t.Fatal(err)
 	}
@@ -721,7 +720,7 @@ func TestMeshLegacyDeliveredThenRemovedIsRetired(t *testing.T) {
 	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn"}) {
 		t.Fatalf("applied = %v", ids)
 	}
-	// Not root: the installer's file remains.
+	// The installer's file remains.
 	if _, err := os.Stat(c.legacySource); err != nil {
 		t.Fatalf("source: %v", err)
 	}
@@ -731,13 +730,11 @@ func TestMeshLegacyRetirementSurvivesARestart(t *testing.T) {
 	requireLegacyKeeping(t)
 	kernel := &fakeMesh{supported: true}
 	c := testMeshComponent(t, kernel, nil)
-	c.legacyRoot = func() bool { return false }
 	if err := c.apply(meshSnapshot(legacyMemberKind("pl", "office", "legacy"))); err != nil {
 		t.Fatal(err)
 	}
 	restarted := testMeshComponent(t, kernel, nil)
 	restarted.legacyPath, restarted.legacySource = c.legacyPath, c.legacySource
-	restarted.legacyRoot = func() bool { return false }
 	if err := restarted.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
 		t.Fatal(err)
 	}
@@ -750,7 +747,6 @@ func TestMeshLegacyRetiredItemIsNotKeptEvenWithTheSourcePresent(t *testing.T) {
 	requireLegacyKeeping(t)
 	kernel := &fakeMesh{supported: true}
 	c := testMeshComponent(t, kernel, nil)
-	c.legacyRoot = func() bool { return false }
 	writeLegacySource(t, c, legacySourceJSON)
 	if err := mesh.WriteLegacyState(c.legacyPath, mesh.LegacyState{Retired: []string{"office"}}); err != nil {
 		t.Fatal(err)
@@ -778,7 +774,6 @@ func TestMeshLegacyRedeliveryClearsTheRetirement(t *testing.T) {
 	requireLegacyKeeping(t)
 	kernel := &fakeMesh{supported: true}
 	c := testMeshComponent(t, kernel, nil)
-	c.legacyRoot = func() bool { return false }
 	if err := mesh.WriteLegacyState(c.legacyPath, mesh.LegacyState{Retired: []string{"office", "other"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -791,48 +786,117 @@ func TestMeshLegacyRedeliveryClearsTheRetirement(t *testing.T) {
 	}
 }
 
-func TestMeshLegacyRootRemovesTheRetiredSource(t *testing.T) {
+// requireSourceIntact fails unless the installer's file still holds exactly
+// want: retirement never removes or changes it.
+func requireSourceIntact(t *testing.T, c *meshComponent, want string) {
+	t.Helper()
+	got, err := os.ReadFile(c.legacySource)
+	if err != nil || string(got) != want {
+		t.Fatalf("source = %q, %v", got, err)
+	}
+}
+
+func TestMeshLegacyRetirementNeverRemovesTheSource(t *testing.T) {
+	requireLegacyKeeping(t)
+	cases := []struct {
+		name  string
+		first string
+		next  string
+	}{
+		{"disappears from one delivery", legacyMemberKind("pl", "office", "legacy"), legacyMember("cn", "n")},
+		{"renamed by the panel", legacyMemberKind("pl", "office", "legacy"), legacyMemberKind("pl", "office2", "legacy")},
+		{"kind changes", legacyMemberKind("pl", "office", "legacy"), legacyMemberKind("pl", "office", "managed")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kernel := &fakeMesh{supported: true}
+			c := testMeshComponent(t, kernel, nil)
+			if err := c.apply(meshSnapshot(tc.first)); err != nil {
+				t.Fatal(err)
+			}
+			writeLegacySource(t, c, legacySourceJSON)
+			if err := c.apply(meshSnapshot(tc.next)); err != nil {
+				t.Fatal(err)
+			}
+			if state := legacyState(t, c); !reflect.DeepEqual(state.Retired, []string{"office"}) {
+				t.Fatalf("state = %+v", state)
+			}
+			requireSourceIntact(t, c, legacySourceJSON)
+			// Delivered anew, then gone again: still nothing removed.
+			if err := c.apply(meshSnapshot(tc.first)); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.apply(meshSnapshot(tc.next)); err != nil {
+				t.Fatal(err)
+			}
+			requireSourceIntact(t, c, legacySourceJSON)
+		})
+	}
+}
+
+func TestMeshLegacyRetiredInTheRecordAfterARestartKeepsTheSource(t *testing.T) {
 	requireLegacyKeeping(t)
 	kernel := &fakeMesh{supported: true}
 	c := testMeshComponent(t, kernel, nil)
-	c.legacyRoot = func() bool { return true }
-	if err := mesh.WriteLegacyState(c.legacyPath, mesh.LegacyState{Delivered: []string{"office"}}); err != nil {
+	writeLegacySource(t, c, legacySourceJSON)
+	if err := mesh.WriteLegacyState(c.legacyPath, mesh.LegacyState{Retired: []string{"office"}}); err != nil {
 		t.Fatal(err)
 	}
-	writeLegacySource(t, c, legacySourceJSON)
 	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(c.legacySource); !os.IsNotExist(err) {
-		t.Fatalf("source remains: %v", err)
+	requireSourceIntact(t, c, legacySourceJSON)
+	restarted := testMeshComponent(t, kernel, nil)
+	restarted.legacyPath, restarted.legacySource = c.legacyPath, c.legacySource
+	if err := restarted.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
+		t.Fatal(err)
+	}
+	requireSourceIntact(t, restarted, legacySourceJSON)
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+}
+
+func TestMeshLegacyOperatorUndoOfRetirementKeepsTheNetworkAgain(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, legacySourceJSON)
+	items := []mesh.KeptLegacy{{ID: "legacy-local", Name: "office", Config: json.RawMessage(legacySourceJSON)}}
+	if err := mesh.WriteLegacyState(c.legacyPath, mesh.LegacyState{Networks: items, Delivered: []string{"office"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
+		t.Fatal(err)
 	}
 	if state := legacyState(t, c); !reflect.DeepEqual(state.Retired, []string{"office"}) {
 		t.Fatalf("state = %+v", state)
 	}
-}
-
-func TestMeshLegacyRootKeepsASourceOfAnotherNetwork(t *testing.T) {
-	requireLegacyKeeping(t)
-	kernel := &fakeMesh{supported: true}
-	c := testMeshComponent(t, kernel, nil)
-	c.legacyRoot = func() bool { return true }
-	if err := mesh.WriteLegacyState(c.legacyPath, mesh.LegacyState{Delivered: []string{"gone"}}); err != nil {
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	requireSourceIntact(t, c, legacySourceJSON)
+	// The operator drops the retired entry and restarts the Agent.
+	state := legacyState(t, c)
+	state.Retired = nil
+	if err := mesh.WriteLegacyState(c.legacyPath, state); err != nil {
 		t.Fatal(err)
 	}
-	writeLegacySource(t, c, legacySourceJSON)
-	if err := c.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
+	restarted := testMeshComponent(t, kernel, nil)
+	restarted.legacyPath, restarted.legacySource = c.legacyPath, c.legacySource
+	if err := restarted.apply(meshSnapshot(legacyMember("cn", "n"))); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(c.legacySource); err != nil {
-		t.Fatalf("source: %v", err)
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn", "legacy-local"}) {
+		t.Fatalf("applied = %v", ids)
 	}
+	requireSourceIntact(t, restarted, legacySourceJSON)
 }
 
 func TestMeshLegacyMoreThan64NamesAreNotTracked(t *testing.T) {
 	requireLegacyKeeping(t)
 	kernel := &fakeMesh{supported: true}
 	c := testMeshComponent(t, kernel, nil)
-	c.legacyRoot = func() bool { return true }
 	if err := mesh.WriteLegacyState(c.legacyPath, mesh.LegacyState{Delivered: []string{"zzz"}}); err != nil {
 		t.Fatal(err)
 	}

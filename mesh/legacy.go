@@ -122,30 +122,6 @@ func NormalizeLegacyNames(names []string) []string {
 	return out
 }
 
-// RunningAsRoot tells whether the process runs as root.
-func RunningAsRoot() bool { return geteuid() == 0 }
-
-// RemoveRetiredSource removes the installer's configuration at source when
-// it holds a legacy network whose name is in names, and answers that name.
-// It answers "" and no error when the file is absent, holds another
-// network, or is not a legacy one.
-func RemoveRetiredSource(source string, names []string) (string, error) {
-	item, err := ReadLegacySource(source)
-	if errors.Is(err, fs.ErrNotExist) || (err == nil && item == nil) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if !slices.Contains(names, item.Name) {
-		return "", nil
-	}
-	if err := os.Remove(source); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return "", ioError(err)
-	}
-	return item.Name, nil
-}
-
 // InstallerInstalled tells whether one of files exists; nil files are
 // InstallerFiles.
 func InstallerInstalled(files []string) bool {

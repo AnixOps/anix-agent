@@ -16,9 +16,10 @@
 - Mesh: a legacy network the panel delivered and then stops delivering is
   retired: its name goes into the kept-network record (`retired`, with
   `delivered` tracking the names across restarts), the installer's local
-  copy is no longer kept or merged back, and a root Agent removes the
-  installer's file when it holds that network. Delivering the name again
-  clears the retirement.
+  copy is no longer kept or merged back, and the Agent logs once that the
+  installer's local copy is left in place and ignored. The Agent never
+  removes the installer's file (decommissioning is the operator's call), and
+  delivering the name again clears the retirement.
 
 ### Changed
 

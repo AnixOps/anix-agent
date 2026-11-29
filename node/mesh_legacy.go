@@ -225,8 +225,8 @@ func (c *meshComponent) loadKept(panelNetworks []panel.MeshNetwork) ([]mesh.Kept
 // trackLegacy compares the panel's legacy networks with those delivered
 // before (in memory; from the record after a restart). A name that is gone
 // is retired: it is added to the record's retired names, so the installer's
-// local copy is never merged back at a later takeover, and the installer's
-// file is removed when it holds that network and the Agent runs as root. A
+// local copy is never merged back at a later takeover; the installer's file
+// itself is never removed (retireSource only logs). A
 // name delivered again leaves the retired names. The record is written
 // (created when there is none) when its names change; the caller holds
 // legacyMu and state is the record as read, updated here.
@@ -278,48 +278,28 @@ func (c *meshComponent) trackLegacy(path string, state *mesh.LegacyState, panelN
 	c.retireSource(state.Retired)
 }
 
-// retireSource handles the installer's file for each retired name, once
-// for each (again after the name was delivered anew and retired again): as
-// root the file is removed when it holds that network; otherwise the Agent
-// cannot read it, and the log says it remains and is ignored.
+// retireSource logs, once for each newly retired name (again after the
+// name was delivered anew and retired again), that the panel no longer
+// delivers that legacy network. It removes nothing: the installer's local
+// copy is the operator's to decommission and stays in place, ignored.
 func (c *meshComponent) retireSource(retired []string) {
 	for name := range c.retiredHandled {
 		if !slices.Contains(retired, name) {
 			delete(c.retiredHandled, name)
 		}
 	}
-	var fresh []string
+	fresh := false
 	for _, name := range retired {
 		if !c.retiredHandled[name] {
-			fresh = append(fresh, name)
+			if c.retiredHandled == nil {
+				c.retiredHandled = map[string]bool{}
+			}
+			c.retiredHandled[name] = true
+			fresh = true
 		}
 	}
-	if len(fresh) == 0 {
-		return
-	}
-	if c.retiredHandled == nil {
-		c.retiredHandled = map[string]bool{}
-	}
-	for _, name := range fresh {
-		c.retiredHandled[name] = true
-	}
-	root := c.legacyRoot
-	if root == nil {
-		root = mesh.RunningAsRoot
-	}
-	if !root() {
-		c.logger().Info("A legacy network is no longer delivered by the panel; the installer's local copy remains and is ignored")
-		return
-	}
-	removed, err := mesh.RemoveRetiredSource(c.legacySourceFile(), fresh)
-	switch {
-	case err != nil:
-		c.logger().WithError(err).Warn("Cannot remove the installer's local copy of a legacy network the panel no longer delivers")
-		for _, name := range fresh {
-			delete(c.retiredHandled, name) // tried again next round.
-		}
-	case removed != "":
-		c.logger().Info("A legacy network is no longer delivered by the panel; the installer's local copy is removed")
+	if fresh {
+		c.logger().Info("A legacy network is no longer delivered by the panel; the installer's local copy is left in place and ignored")
 	}
 }
 
