@@ -4,6 +4,10 @@
 
 ### Added
 
+- Mesh: the kernel's per-network `hostGroups[]` status (`cidr`, `role`,
+  `advertising`, `withheld`) is passed on to Control unchanged as
+  `networks[].hostGroups` in `mesh.status`, and left out when the kernel
+  gives none. The Agent does not read it.
 - Mesh: a network's `region_info` from the panel is passed to the kernel
   verbatim, only when the kernel lists `mesh_region_info` and only on a
   managed network (otherwise it is dropped, as the kernel refuses unknown

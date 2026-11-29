@@ -30,13 +30,15 @@ type fakeMesh struct {
 	// paths: the kernel applies routing.paths.
 	paths bool
 	// pathState is the networks' paths (by id), raw.
-	pathState  map[string]json.RawMessage
-	applied    [][]panel.MeshNetwork
-	instanceID string
-	requests   []panel.MeshRegionRequest
-	keys       map[string]string
-	failures   map[string]*panel.MeshFailure
-	statusErr  error
+	pathState map[string]json.RawMessage
+	// hostGroupState is the networks' hostGroups (by id), raw.
+	hostGroupState map[string]json.RawMessage
+	applied        [][]panel.MeshNetwork
+	instanceID     string
+	requests       []panel.MeshRegionRequest
+	keys           map[string]string
+	failures       map[string]*panel.MeshFailure
+	statusErr      error
 	// applyErr is what ApplyMesh answers, nothing applied.
 	applyErr error
 	// refuseKept is what ApplyMesh answers to a list with a kept (layered)
@@ -99,6 +101,7 @@ func (f *fakeMesh) MeshStatus(context.Context) (panel.MeshState, error) {
 			entry.ExternalBridge = f.bridges[network.ID]
 			entry.Alerts = f.alerts[network.ID]
 			entry.Paths = f.pathState[network.ID]
+			entry.HostGroups = f.hostGroupState[network.ID]
 			if failure := f.failures[network.ID]; failure != nil {
 				entry.Running, entry.Failure = false, failure
 			}
@@ -932,6 +935,34 @@ func TestMeshPassesPathStateThrough(t *testing.T) {
 	kernel.statusErr = errors.New("down")
 	if got := encoded(); strings.Contains(got, `"paths"`) {
 		t.Fatalf("kernel down: %s", got)
+	}
+}
+
+// The kernel's host group state is reported as it gives it, and left out
+// when it gives none.
+func TestMeshPassesHostGroupStateThrough(t *testing.T) {
+	state := json.RawMessage(`[{"cidr":"10.127.0.0/24","role":"gateway","advertising":true,"withheld":false}]`)
+	kernel := &fakeMesh{supported: true, hostGroupState: map[string]json.RawMessage{"cn": state}}
+	c := testMeshComponent(t, kernel, nil)
+	member := `,"mesh":{"networks":[` +
+		`{"id":"cn","name":"mesh-cn","secret":"s","secure_mode":true,"address":"10.150.0.5/16","native_keys":[]}]}`
+	if err := c.apply(meshSnapshot(member)); err != nil {
+		t.Fatal(err)
+	}
+	encoded := func() string {
+		status, _, _ := c.status(context.Background())
+		entry, err := json.Marshal(status.Networks[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(entry)
+	}
+	if got := encoded(); !strings.Contains(got, `"hostGroups":`+string(state)) {
+		t.Fatalf("hostGroups: %s", got)
+	}
+	delete(kernel.hostGroupState, "cn")
+	if got := encoded(); strings.Contains(got, `"hostGroups"`) {
+		t.Fatalf("absent hostGroups: %s", got)
 	}
 }
 
