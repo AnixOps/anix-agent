@@ -69,6 +69,9 @@ type legacyPlan struct {
 	// dropped are the panel networks not given to the kernel for a kept one
 	// (by id, with the alert detail).
 	dropped map[string]string
+	// droppedReason is the alert reason of a dropped network when it is not
+	// name_taken (port_conflict), by id.
+	droppedReason map[string]string
 	// replaced are the kept networks a panel network replaces (kept name to
 	// the panel network's id), which stay in the record until the kernel
 	// runs the panel's.
@@ -114,10 +117,12 @@ func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) legacyPla
 			c.legacyWarned = text
 			c.logger().WithError(err).Warn("The local legacy network is not kept: the local configuration cannot be used")
 		}
+		c.portWarned = ""
 		return plan
 	}
 	c.legacyWarned = ""
 	if len(items) == 0 {
+		c.portWarned = ""
 		return plan
 	}
 	nativeKeys := c.core.MeshNativeKeysSupported()
@@ -165,6 +170,7 @@ func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) legacyPla
 			c.logger().Info("A panel network uses the id of a kept local legacy network; the kept one has a new id")
 		}
 	}
+	c.holdPortConflicts(&plan, panelNetworks, keptNetworks)
 	if len(keptNetworks) == 0 && len(plan.dropped) == 0 {
 		return plan
 	}

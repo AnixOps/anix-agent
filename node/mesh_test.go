@@ -167,8 +167,9 @@ func TestMeshRunsTheMemberOnTheKernel(t *testing.T) {
 	if err := c.apply(meshSnapshot("")); err != nil || len(kernel.applied) != 2 || kernel.applied[1] != nil {
 		t.Fatalf("no member: %v, applied %+v", err, kernel.applied)
 	}
-	// A node in no region reports nothing: Control refuses it (not_assigned).
-	if status, _, ok := c.status(context.Background()); ok || len(status.Networks) != 0 {
+	// A node in no region reports no networks; the bare status (platform and
+	// features) goes only where the Agent keeps the local legacy network.
+	if status, _, ok := c.status(context.Background()); ok != legacyKeeping || len(status.Networks) != 0 {
 		t.Fatalf("status = %+v, ok %v", status, ok)
 	}
 }
@@ -225,11 +226,18 @@ func TestMeshReportsTheStatusThenTheRegionRequests(t *testing.T) {
 	}
 	c.negotiated = true
 
-	// In no region: nothing goes and the kernel keeps the requests.
+	// In no region: no region request goes and the kernel keeps them. Where
+	// the Agent keeps the local legacy network the bare status goes (its
+	// platform and features); elsewhere nothing.
 	c.report()
-	if len(sent) != 0 || len(kernel.done) != 0 {
+	wantSent := 0
+	if legacyKeeping {
+		wantSent = 1
+	}
+	if len(sent) != wantSent || len(kernel.done) != 0 {
 		t.Fatalf("sent %d reports, done %v", len(sent), kernel.done)
 	}
+	sent = nil
 
 	if err := c.apply(meshSnapshot(meshMember)); err != nil {
 		t.Fatal(err)
@@ -974,8 +982,8 @@ func TestMeshStatusCarriesTheFeatures(t *testing.T) {
 	}
 	status, _, _ := c.status(context.Background())
 	payload, _ := json.Marshal(status)
-	has := strings.Contains(string(payload), `"features":["mesh_legacy_keep"]`)
-	if has != legacyKeeping {
+	has := strings.Contains(string(payload), `"features":["mesh_legacy_keep","mesh_hold"]`)
+	if has != legacyKeeping || !strings.Contains(string(payload), `"mesh_hold"`) {
 		t.Fatalf("payload = %s", payload)
 	}
 }
@@ -983,9 +991,66 @@ func TestMeshStatusCarriesTheFeatures(t *testing.T) {
 func TestMeshStatusCarriesTheFeaturesWithoutAMember(t *testing.T) {
 	c := testMeshComponent(t, &fakeMesh{supported: true}, nil)
 	status, _, _ := c.status(context.Background())
-	if legacyKeeping && !reflect.DeepEqual(status.Features, []string{"mesh_legacy_keep"}) {
-		t.Fatalf("features = %v", status.Features)
+	want := []string{"mesh_hold"}
+	if legacyKeeping {
+		want = []string{"mesh_legacy_keep", "mesh_hold"}
 	}
+	if !reflect.DeepEqual(status.Features, want) {
+		t.Fatalf("features = %v, want %v", status.Features, want)
+	}
+}
+
+// The panel waits for platform and features before it delivers anything, so
+// a Linux Agent reports mesh.status with a member or without, with networks
+// or without, and on a kernel without the mesh.
+func TestMeshReportsFeaturesWithoutAMemberOrNetworks(t *testing.T) {
+	requireLegacyKeeping(t)
+	old := meshPlatform
+	meshPlatform = "linux"
+	t.Cleanup(func() { meshPlatform = old })
+	for name, kernel := range map[string]*fakeMesh{
+		"mesh kernel":    {supported: true, requests: []panel.MeshRegionRequest{{ID: "r1", Region: "eu"}}},
+		"no mesh kernel": {supported: false},
+	} {
+		for member, snapshot := range map[string]string{
+			"no member":                         "",
+			"no networks":                       `,"mesh":{"networks":[]}`,
+			"no networks, region without probe": `,"mesh":{"networks":[],"region":{"current":null}}`,
+		} {
+			c := testMeshComponent(t, kernel, nil)
+			var sent []*agentv1pb.PackageReport
+			c.sendReport = func(report *agentv1pb.PackageReport) error {
+				sent = append(sent, report)
+				return nil
+			}
+			c.negotiated = true
+			if err := c.apply(meshSnapshot(snapshot)); err != nil {
+				t.Fatalf("%s, %s: %v", name, member, err)
+			}
+			c.report()
+			// Only the status: the kernel keeps its region requests.
+			if len(sent) != 1 || sent[0].GetKind() != agentapi.MeshStatusKind || len(kernel.done) != 0 {
+				t.Fatalf("%s, %s: sent %v, done %v", name, member, sent, kernel.done)
+			}
+			var got panel.MeshStatus
+			if err := json.Unmarshal(sent[0].GetPayloadJson(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Platform != "linux" || !reflect.DeepEqual(got.Features, []string{panel.MeshFeatureLegacyKeep, panel.MeshFeatureHold}) || len(got.Networks) != 0 {
+				t.Fatalf("%s, %s: status = %s", name, member, sent[0].GetPayloadJson())
+			}
+			if !strings.Contains(string(sent[0].GetPayloadJson()), `"networks":[]`) {
+				t.Fatalf("%s, %s: networks not an empty list: %s", name, member, sent[0].GetPayloadJson())
+			}
+		}
+	}
+	// Not negotiated: nothing goes.
+	c := testMeshComponent(t, &fakeMesh{supported: true}, nil)
+	c.sendReport = func(*agentv1pb.PackageReport) error {
+		t.Error("sent without a negotiated session")
+		return nil
+	}
+	c.report()
 }
 
 func TestMeshStatusCarriesTheRegionProbe(t *testing.T) {
@@ -1030,8 +1095,9 @@ func TestMeshReportsTheLatenciesOfANodeWaitingForItsRegion(t *testing.T) {
 	if string(kernel.region) != object || len(kernel.applied) != 1 || len(kernel.applied[0]) != 0 {
 		t.Fatalf("region = %s, applied = %+v", kernel.region, kernel.applied)
 	}
-	// No round yet: nothing to report.
-	if _, _, ok := c.status(context.Background()); ok {
+	// No round yet: no probe to report (the bare status goes where the
+	// Agent keeps the local legacy network).
+	if status, _, ok := c.status(context.Background()); ok != legacyKeeping || status.RegionProbe != nil {
 		t.Fatal("reported before the first round")
 	}
 	kernel.probe = probe
@@ -1041,16 +1107,16 @@ func TestMeshReportsTheLatenciesOfANodeWaitingForItsRegion(t *testing.T) {
 		!strings.Contains(string(payload), `"region_probe":`+string(probe)) || !strings.Contains(string(payload), `"networks":[]`) {
 		t.Fatalf("status = %s, requests %+v, ok %v", payload, requests, ok)
 	}
-	// Without the feature, or without a region object: nothing.
+	// Without the feature, or without a region object: no probe.
 	kernel.regionProbe = false
-	if _, _, ok := c.status(context.Background()); ok {
+	if status, _, ok := c.status(context.Background()); ok != legacyKeeping || status.RegionProbe != nil {
 		t.Fatal("reported without mesh_region_probe")
 	}
 	kernel.regionProbe = true
 	if err := c.apply(meshSnapshot(`,"mesh":{"networks":[]}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := c.status(context.Background()); ok {
+	if status, _, ok := c.status(context.Background()); ok != legacyKeeping || status.RegionProbe != nil {
 		t.Fatal("reported without a region object")
 	}
 }
@@ -1079,5 +1145,102 @@ func TestMeshSendsAWithdrawalAsItIs(t *testing.T) {
 	}
 	if strings.Join(kernel.done, ",") != "w1,r1" {
 		t.Fatalf("done = %v", kernel.done)
+	}
+}
+
+const meshMemberEU = `,"mesh":{"networks":[{"id":"eu","name":"m","secret":"s2","secure_mode":true,"address":"10.151.0.5/16"}]}`
+
+const meshHoldMember = `,"mesh":{"hold":true,"networks":[],"region":{"current":"apac"},"takeover":{"service_names":["old.service"]}}`
+
+func TestMeshHoldKeepsTheRunningNetworks(t *testing.T) {
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, map[string]bool{"old.service": false})
+	if err := c.apply(meshSnapshot(meshMember)); err != nil {
+		t.Fatal(err)
+	}
+	region := string(kernel.region)
+	if err := c.apply(meshSnapshot(meshHoldMember)); err != nil {
+		t.Fatal(err)
+	}
+	if len(kernel.applied) != 1 || string(kernel.region) != region {
+		t.Fatalf("applied %d, region %s (was %s)", len(kernel.applied), kernel.region, region)
+	}
+	if c.member == nil || c.member.Hold || len(c.member.Networks) != 1 {
+		t.Fatalf("member = %+v", c.member)
+	}
+	status, _, ok := c.status(context.Background())
+	if !ok || !status.Held || len(status.Networks) != 1 || !status.Networks[0].Running {
+		t.Fatalf("status = %+v", status)
+	}
+	if !reflect.DeepEqual(status.Features, meshFeaturesWant()) {
+		t.Fatalf("features = %v", status.Features)
+	}
+	// The retry loop does not reapply while held.
+	c.retry()
+	if len(kernel.applied) != 1 {
+		t.Fatalf("retry applied: %d", len(kernel.applied))
+	}
+}
+
+func meshFeaturesWant() []string {
+	want := []string{panel.MeshFeatureHold}
+	if legacyKeeping {
+		want = []string{panel.MeshFeatureLegacyKeep, panel.MeshFeatureHold}
+	}
+	return want
+}
+
+func TestMeshHoldWithoutAPreviousMemberAppliesNothing(t *testing.T) {
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	if err := c.apply(meshSnapshot(meshHoldMember)); err != nil {
+		t.Fatal(err)
+	}
+	if len(kernel.applied) != 0 || kernel.region != nil || c.member != nil {
+		t.Fatalf("applied %+v, region %s, member %+v", kernel.applied, kernel.region, c.member)
+	}
+	status, _, ok := c.status(context.Background())
+	if !ok || !status.Held {
+		t.Fatalf("status = %+v, ok %v", status, ok)
+	}
+	// The first real member is applied afterwards.
+	if err := c.apply(meshSnapshot(meshMember)); err != nil || len(kernel.applied) != 1 || len(kernel.applied[0]) != 1 {
+		t.Fatalf("after hold: %v, applied %+v", err, kernel.applied)
+	}
+}
+
+func TestMeshAppliesADifferentMemberAfterAHold(t *testing.T) {
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	for _, member := range []string{meshMember, meshHoldMember, meshMemberEU} {
+		if err := c.apply(meshSnapshot(member)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(kernel.applied) != 2 || len(kernel.applied[1]) != 1 || kernel.applied[1][0].ID != "eu" {
+		t.Fatalf("applied = %+v", kernel.applied)
+	}
+	status, _, _ := c.status(context.Background())
+	if status.Held {
+		t.Fatalf("still held: %+v", status)
+	}
+}
+
+// The member equal to the one applied before the hold is not applied again:
+// the kernel still runs it, and nothing is removed.
+func TestMeshDoesNotReapplyTheSameMemberAfterAHold(t *testing.T) {
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	for _, member := range []string{meshMember, meshHoldMember, meshMember} {
+		if err := c.apply(meshSnapshot(member)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(kernel.applied) != 1 || len(kernel.applied[0]) != 1 {
+		t.Fatalf("applied = %+v", kernel.applied)
+	}
+	status, _, _ := c.status(context.Background())
+	if status.Held || len(status.Networks) != 1 || !status.Networks[0].Running {
+		t.Fatalf("status = %+v", status)
 	}
 }

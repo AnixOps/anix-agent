@@ -913,3 +913,201 @@ func TestMeshLegacyMoreThan64NamesAreNotTracked(t *testing.T) {
 		t.Fatalf("state = %+v", state)
 	}
 }
+
+// keptSourceListen is the installer's configuration with the given
+// node.listen list (raw JSON).
+func keptSourceListen(listen string) string {
+	return `{"config_version":1,` +
+		`"network":{"name":"office","secret":"legacy-secret-value","kind":"legacy","secure_mode":false},` +
+		`"node":{"address":"10.126.0.5/24","role":"full","listen":` + listen + `},` +
+		`"peers":[],"routing":{"policy":"latency"}}`
+}
+
+// listenMember is a member with one panel network listening on listen (raw
+// JSON); an empty listen leaves the field out.
+func listenMember(id, name, kind, listen string) string {
+	if kind != "" {
+		kind = `,"kind":"` + kind + `"`
+	}
+	if listen != "" {
+		listen = `,"listen":` + listen
+	}
+	return `,"mesh":{"networks":[{"id":"` + id + `","name":"` + name + `","secret":"panel-secret-value","secure_mode":true,"address":"10.150.0.5/16"` + kind + listen + `}]}`
+}
+
+const bothOn11010 = `[{"transport":"tcp","port":11010},{"transport":"udp","port":11010}]`
+
+func TestMeshLegacyPortConflictHoldsThePanelNetwork(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, keptSourceListen(bothOn11010))
+	if err := c.apply(meshSnapshot(listenMember("cn", "region", "managed", bothOn11010))); err != nil {
+		t.Fatal(err)
+	}
+	// The kept network is submitted, the panel's is not.
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"legacy-local"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	status, _, _ := c.status(context.Background())
+	if len(status.Networks) != 2 {
+		t.Fatalf("status = %+v", status)
+	}
+	held := status.Networks[0]
+	detail, ok := alertDetail(held, panel.MeshAlertLegacyNetworkUnmanaged)
+	if held.ID != "cn" || held.Running || held.Error != "" || !ok ||
+		alertReason(held, panel.MeshAlertLegacyNetworkUnmanaged) != panel.MeshLegacyReasonPortConflict ||
+		!strings.Contains(detail, "11010") || strings.Contains(detail, "secret") {
+		t.Fatalf("panel entry = %+v", held)
+	}
+	keptEntry := status.Networks[1]
+	if !keptEntry.Running || alertReason(keptEntry, panel.MeshAlertLegacyNetworkUnmanaged) != panel.MeshLegacyReasonKept {
+		t.Fatalf("kept entry = %+v", keptEntry)
+	}
+	payload, _ := json.Marshal(status)
+	if strings.Contains(string(payload), "panel-secret-value") || strings.Contains(string(payload), "legacy-secret-value") {
+		t.Fatalf("status leaks a secret: %s", payload)
+	}
+}
+
+func TestMeshLegacyDifferentPortIsNoConflict(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, keptSourceListen(bothOn11010))
+	if err := c.apply(meshSnapshot(listenMember("cn", "region", "managed", `[{"transport":"tcp","port":11012},{"transport":"udp","port":11012}]`))); err != nil {
+		t.Fatal(err)
+	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn", "legacy-local"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	status, _, _ := c.status(context.Background())
+	if reason := alertReason(status.Networks[0], panel.MeshAlertLegacyNetworkUnmanaged); reason != "" {
+		t.Fatalf("panel entry = %+v", status.Networks[0])
+	}
+}
+
+func TestMeshLegacyPortConflictEndsWhenTheDeliveryChangesThePort(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, keptSourceListen(bothOn11010))
+	if err := c.apply(meshSnapshot(listenMember("cn", "region", "managed", bothOn11010))); err != nil {
+		t.Fatal(err)
+	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"legacy-local"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	if c.portWarned == "" {
+		t.Fatal("the conflict was not noted")
+	}
+	// The same delivery again does not change the note.
+	before := c.portWarned
+	if err := c.run(c.member); err != nil || c.portWarned != before {
+		t.Fatalf("run: %v, note %q", err, c.portWarned)
+	}
+	// A later delivery with another port starts the network by itself.
+	if err := c.apply(meshSnapshot(listenMember("cn", "region", "managed", `[{"transport":"tcp","port":11012},{"transport":"udp","port":11012}]`))); err != nil {
+		t.Fatal(err)
+	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn", "legacy-local"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	if c.portWarned != "" {
+		t.Fatalf("note = %q", c.portWarned)
+	}
+	status, _, _ := c.status(context.Background())
+	if !status.Networks[0].Running || alertReason(status.Networks[0], panel.MeshAlertLegacyNetworkUnmanaged) != "" {
+		t.Fatalf("panel entry = %+v", status.Networks[0])
+	}
+}
+
+func TestMeshLegacyTCPAndUDPOnTheSamePortDoNotConflict(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, keptSourceListen(`[{"transport":"tcp","port":11010}]`))
+	if err := c.apply(meshSnapshot(listenMember("cn", "region", "managed", `[{"transport":"udp","port":11010}]`))); err != nil {
+		t.Fatal(err)
+	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn", "legacy-local"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+}
+
+func TestMeshLegacySpecificAddressesDoNotConflictUnlessTheyOverlap(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, keptSourceListen(`[{"transport":"tcp","port":11010,"address":"192.0.2.1"}]`))
+	apply := func(listen string) []string {
+		t.Helper()
+		if err := c.apply(meshSnapshot(listenMember("cn", "region", "managed", listen))); err != nil {
+			t.Fatal(err)
+		}
+		return networkIDs(lastApplied(kernel))
+	}
+	both := []string{"cn", "legacy-local"}
+	for _, listen := range []string{
+		`[{"transport":"tcp","port":11010,"address":"192.0.2.2"}]`,
+		`[{"transport":"tcp","port":11010,"address":"2001:db8::1"}]`,
+	} {
+		if ids := apply(listen); !reflect.DeepEqual(ids, both) {
+			t.Fatalf("%s: applied = %v", listen, ids)
+		}
+	}
+	// The same address, a wildcard and the defaults do overlap.
+	for _, listen := range []string{
+		`[{"transport":"tcp","port":11010,"address":"192.0.2.1"}]`,
+		`[{"transport":"tcp","port":11010}]`,
+		`[{"transport":"tcp","port":11010,"address":"0.0.0.0"}]`,
+		`[{"transport":"tcp","port":11010,"address":"::"}]`,
+		`[{"transport":"tcp"}]`, // no port: the default one
+		`[{"port":11010}]`,      // no transport: tcp
+	} {
+		if ids := apply(listen); !reflect.DeepEqual(ids, []string{"legacy-local"}) {
+			t.Fatalf("%s: applied = %v", listen, ids)
+		}
+	}
+}
+
+func TestMeshLegacyNetworksWithoutListenAreNotInConflict(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, keptSourceListen(bothOn11010))
+	if err := c.apply(meshSnapshot(listenMember("cn", "region", "managed", ""))); err != nil {
+		t.Fatal(err)
+	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"cn", "legacy-local"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+}
+
+func TestMeshLegacyMissingTransportIsTCPAndPortZeroIsUnreadable(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, keptSourceListen(`[{"port":11010}]`))
+	apply := func(listen string) []string {
+		t.Helper()
+		if err := c.apply(meshSnapshot(listenMember("cn", "region", "managed", listen))); err != nil {
+			t.Fatal(err)
+		}
+		return networkIDs(lastApplied(kernel))
+	}
+	// A missing transport is tcp: it conflicts with tcp, not with udp.
+	if ids := apply(`[{"transport":"tcp","port":11010}]`); !reflect.DeepEqual(ids, []string{"legacy-local"}) {
+		t.Fatalf("tcp: applied = %v", ids)
+	}
+	if ids := apply(`[{"transport":"udp","port":11010}]`); !reflect.DeepEqual(ids, []string{"cn", "legacy-local"}) {
+		t.Fatalf("udp: applied = %v", ids)
+	}
+	// Port 0 is refused by the kernel: unreadable, so no conflict; nor is a
+	// URL string or an empty list.
+	for _, listen := range []string{`[{"transport":"tcp","port":0}]`, `["tcp://0.0.0.0:11010"]`, `[]`} {
+		if ids := apply(listen); !reflect.DeepEqual(ids, []string{"cn", "legacy-local"}) {
+			t.Fatalf("%s: applied = %v", listen, ids)
+		}
+	}
+}

@@ -22,6 +22,10 @@ type Mesh struct {
 	Region json.RawMessage `json:"region,omitempty"`
 	// Takeover is deployment data the panel keeps; nil for none.
 	Takeover *MeshTakeover `json:"takeover,omitempty"`
+	// Hold asks the Agent to keep the networks it runs and ignore this
+	// delivery's networks, region and takeover. The panel sends it only to
+	// an Agent that lists the feature mesh_hold.
+	Hold bool `json:"hold,omitempty"`
 }
 
 // MeshNetwork is one network of the member, flat: without ID it is the
@@ -196,11 +200,17 @@ type MeshStatus struct {
 	// Features are the capabilities of this Agent, by name; left out when
 	// it has none.
 	Features []string `json:"features,omitempty"`
+	// Held: the Agent honours a delivery with hold and keeps the networks
+	// it ran before; left out otherwise.
+	Held bool `json:"held,omitempty"`
 }
 
 // MeshFeatureLegacyKeep: the Agent keeps a node's local legacy network and
 // retires one the panel stops delivering.
 const MeshFeatureLegacyKeep = "mesh_legacy_keep"
+
+// MeshFeatureHold: the Agent honours a member with hold (every platform).
+const MeshFeatureHold = "mesh_hold"
 
 // MeshNetworkStatus is one network as the core runs it. The core answers
 // it with Tag; the report carries ID.
@@ -319,7 +329,8 @@ const (
 	// Agent kept from the node's local configuration because the panel does
 	// not deliver it; also raised on a panel network that clashes with it
 	// (same name or id, which is then not applied), and on every panel
-	// network while that local configuration cannot be used.
+	// network while that local configuration cannot be used, or listens on
+	// a port the kept network uses (reason port_conflict).
 	MeshAlertLegacyNetworkUnmanaged = "legacy_network_unmanaged"
 )
 
@@ -342,6 +353,10 @@ const (
 	MeshLegacyReasonNameTaken        = "name_taken"
 	MeshLegacyReasonKept             = "kept"
 	MeshLegacyReasonKernelRefused    = "kernel_refused"
+	// MeshLegacyReasonPortConflict: the panel network listens on a port a
+	// kept local legacy network uses, so it is not applied until the port
+	// differs.
+	MeshLegacyReasonPortConflict = "port_conflict"
 )
 
 // MeshTakeoverResult says what the takeover found and stopped.

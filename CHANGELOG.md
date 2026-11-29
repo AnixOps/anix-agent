@@ -4,6 +4,11 @@
 
 ### Added
 
+- Mesh: the panel may send `"hold": true` in the member `mesh` (only to an
+  Agent that lists `mesh_hold`): the Agent keeps the networks it runs and
+  ignores that delivery's networks, region and takeover, and `mesh.status`
+  carries `held: true` meanwhile. `mesh_hold` is reported in `features` on
+  every platform.
 - Mesh: `mesh.status` carries a top-level `platform` (the node's operating
   system as Go names it), so the panel can tell which nodes may bridge a
   legacy network.
@@ -21,12 +26,23 @@
   removes the installer's file (decommissioning is the operator's call), and
   delivering the name again clears the retirement.
 
+- Mesh: a panel network that listens on a protocol and port (addresses
+  overlapping) a kept local legacy network uses is held back instead of
+  failing the kernel's later start: the kept network keeps running, the
+  panel's network reports `legacy_network_unmanaged` with the new reason
+  `port_conflict` (the detail names only the port), and it starts by itself
+  once a later delivery changes the port.
+
 ### Changed
 
 - Mesh: the `kept` alert's `detail` is now only the network name.
 
 ### Fixed
 
+- Mesh: on Linux the Agent now always reports `mesh.status` with `platform`
+  and `features` (`mesh_legacy_keep`), also for a node with no `mesh`
+  member or no networks, so the panel, which waits for the feature before
+  it delivers, no longer deadlocks. Such a status has empty `networks`.
 - Mesh: keeping the local legacy network of an installer-managed node now
   works on real nodes. The standalone installer's `mesh.json` is read as the
   kernel's layered configuration (no `type`/`tag` needed), kept whole, so
