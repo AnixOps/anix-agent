@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 5.0.13 - 2026-11-29
+
 ### Added
 
 - Agent identity: an Agent that was offline longer than its certificate's
