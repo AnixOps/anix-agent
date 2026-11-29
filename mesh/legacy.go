@@ -1,6 +1,8 @@
 package mesh
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/AnixOps/anix-agent/v5/api/panel"
@@ -60,6 +63,13 @@ var (
 var openSource = func(path string) (io.ReadCloser, error) {
 	return os.Open(path) // #nosec G304 -- the standalone installer's configuration.
 }
+
+// geteuid and fchown are the root check and the ownership change; tests
+// replace them to take the root-only paths as a normal user.
+var (
+	geteuid = os.Geteuid
+	fchown  = func(fd, uid, gid int) error { return syscall.Fchown(fd, uid, gid) }
+)
 
 // KeptLegacy is one legacy network the Agent keeps: ID names it to the
 // kernel and the panel, Config is the source's layered configuration (the
@@ -241,9 +251,17 @@ func normalizeLegacy(data []byte) (json.RawMessage, string, error) {
 // that matches fs.ErrNotExist; a permission error matches
 // ErrLegacyPermission, a record that is not valid ErrLegacyInvalid.
 func LoadLegacyRecord(path string) ([]KeptLegacy, error) {
-	data, err := os.ReadFile(path) // #nosec G304 -- the Agent's own state file.
+	file, err := openRecord(path)
 	if err != nil {
 		return nil, ioError(err)
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, legacySourceLimit+1))
+	if err != nil {
+		return nil, ioError(err)
+	}
+	if len(data) > legacySourceLimit {
+		return nil, invalid("%s is larger than %d bytes", path, legacySourceLimit)
 	}
 	var record legacyRecord
 	if err := json.Unmarshal(data, &record); err != nil {
@@ -274,6 +292,29 @@ func LoadLegacyRecord(path string) ([]KeptLegacy, error) {
 	return record.Networks, nil
 }
 
+// openRecord opens the record without following a link and requires a
+// regular file with a single link: a hard link could be a file of another
+// owner. The error for any other kind matches ErrLegacyInvalid.
+func openRecord(path string) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) // #nosec G304 -- the Agent's own state file.
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, invalid("%s is a link", path)
+		}
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); !info.Mode().IsRegular() || (ok && uint64(stat.Nlink) != 1) {
+		file.Close()
+		return nil, invalid("%s is not a regular file with a single link", path)
+	}
+	return file, nil
+}
+
 // WriteLegacyRecord writes the record, an empty list included: the file
 // marks the local configuration as read.
 func WriteLegacyRecord(path string, items []KeptLegacy) error {
@@ -302,7 +343,7 @@ func writeLegacyRecord(path string, items []KeptLegacy, own *owner) error {
 // ownership. Neither is followed through a symbolic link.
 func KeepLegacy(source, record string, used map[string]bool) error {
 	own := stateOwner(record)
-	if _, err := os.Stat(record); err == nil {
+	if _, err := os.Lstat(record); err == nil {
 		return applyOwnership(record, own)
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return ioError(err)
@@ -331,7 +372,7 @@ type owner struct{ uid, gid int }
 // stateOwner is the owner of the directory above the record's, when
 // running as root; nil for no change.
 func stateOwner(record string) *owner {
-	if os.Geteuid() != 0 {
+	if geteuid() != 0 {
 		return nil
 	}
 	info, err := os.Stat(filepath.Dir(filepath.Dir(record)))
@@ -345,19 +386,20 @@ func stateOwner(record string) *owner {
 	return &owner{uid: int(stat.Uid), gid: int(stat.Gid)}
 }
 
-// applyOwnership gives the existing record and its directory to own, by
-// descriptors opened without following links.
+// applyOwnership checks the existing record (a regular file with a single
+// link, not a link) and gives it and its directory to own, by descriptors
+// opened without following links. The check is made without own too.
 func applyOwnership(record string, own *owner) error {
+	file, err := openRecord(record)
+	if err != nil {
+		return ioError(err)
+	}
+	defer file.Close()
 	if own == nil {
 		return nil
 	}
-	file, err := os.OpenFile(record, os.O_RDONLY|syscall.O_NOFOLLOW, 0) // #nosec G304 -- the Agent's own state file.
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	if err := file.Chown(own.uid, own.gid); err != nil {
-		return err
+	if err := fchown(int(file.Fd()), own.uid, own.gid); err != nil { // #nosec G115 -- a descriptor.
+		return &fs.PathError{Op: "chown", Path: record, Err: err}
 	}
 	return chownDir(filepath.Dir(record), own)
 }
@@ -380,7 +422,7 @@ func chownDir(dir string, own *owner) error {
 	if stat.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 		return fmt.Errorf("%s is not a directory", dir)
 	}
-	if err := syscall.Fchown(fd, own.uid, own.gid); err != nil {
+	if err := fchown(fd, own.uid, own.gid); err != nil {
 		return &fs.PathError{Op: "chown", Path: dir, Err: err}
 	}
 	return nil
@@ -388,14 +430,16 @@ func chownDir(dir string, own *owner) error {
 
 // WriteAtomic writes data to path whole or not at all: a 0600 temporary
 // file in a 0700 directory, synced, renamed over path, then the directory
-// synced. pattern names the temporary file. The directory must be a real
-// directory, not a link.
+// synced. pattern names the temporary file (its "*" is replaced by random
+// text). The directory must be a real directory, not a link.
 func WriteAtomic(path, pattern string, data []byte) error {
 	return writeAtomicOwned(path, pattern, data, nil)
 }
 
 // writeAtomicOwned is WriteAtomic that also gives the file to own (not nil)
-// before it takes its place, through the open temporary file.
+// before it takes its place, through the open temporary file. Once the
+// directory is checked, every step goes through a root opened on it, so
+// replacing the directory by a link afterwards changes nothing.
 func writeAtomicOwned(path, pattern string, data []byte, own *owner) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -408,17 +452,28 @@ func writeAtomicOwned(path, pattern string, data []byte, own *owner) error {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return fmt.Errorf("%s is not a plain directory", dir)
 	}
-	// CreateTemp opens with O_EXCL: a planted link of that name is refused.
-	tmp, err := os.CreateTemp(dir, pattern)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
-	name := tmp.Name()
-	defer os.Remove(name) // #nosec G104 -- gone after the rename.
+	defer root.Close()
+	// The root is the directory that was checked, not one swapped in since.
+	opened, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, opened) {
+		return fmt.Errorf("%s changed while it was opened", dir)
+	}
+	tmp, name, err := createTemp(root, pattern)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(name) // #nosec G104 -- gone after the rename.
 	if own != nil {
-		if err := tmp.Chown(own.uid, own.gid); err != nil {
+		if err := fchown(int(tmp.Fd()), own.uid, own.gid); err != nil { // #nosec G115 -- a descriptor.
 			tmp.Close()
-			return err
+			return &fs.PathError{Op: "chown", Path: name, Err: err}
 		}
 	}
 	if _, err := tmp.Write(data); err != nil {
@@ -432,13 +487,35 @@ func writeAtomicOwned(path, pattern string, data []byte, own *owner) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(name, path); err != nil {
+	if err := root.Rename(name, filepath.Base(path)); err != nil {
 		return err
 	}
-	d, err := os.Open(dir) // #nosec G304 -- the Agent's own state directory.
+	d, err := root.Open(".")
 	if err != nil {
 		return err
 	}
 	defer d.Close()
 	return d.Sync()
+}
+
+// createTemp creates a 0600 file in root with a random name made from
+// pattern, with O_EXCL: a planted file or link of that name is refused.
+func createTemp(root *os.Root, pattern string) (*os.File, string, error) {
+	prefix, suffix, _ := strings.Cut(pattern, "*")
+	for range 16 {
+		var random [8]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return nil, "", err
+		}
+		name := prefix + hex.EncodeToString(random[:]) + suffix
+		file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		return file, name, nil
+	}
+	return nil, "", fmt.Errorf("cannot create a temporary file in %s", root.Name())
 }

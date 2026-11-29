@@ -580,3 +580,64 @@ func TestMeshLegacyKernelRefusalIsReportedWithoutItsText(t *testing.T) {
 		t.Fatalf("apply = %v", err)
 	}
 }
+
+func TestMeshLegacyTwoRenamedKeptItemsNeverShareAnID(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	// Two kept items, each on an id that a panel network takes. (A record
+	// that repeats an id is invalid, so the stored ids differ.)
+	second := strings.Replace(legacySourceJSON, `"name":"office"`, `"name":"branch"`, 1)
+	err := mesh.WriteLegacyRecord(c.legacyPath, []mesh.KeptLegacy{
+		{ID: "aa", Name: "office", Config: json.RawMessage(legacySourceJSON)},
+		{ID: "bb", Name: "branch", Config: json.RawMessage(second)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := meshSnapshot(`,"mesh":{"networks":[` +
+		`{"id":"aa","name":"n1","secret":"s","secure_mode":true,"address":"10.150.0.5/16"},` +
+		`{"id":"bb","name":"n2","secret":"s","secure_mode":true,"address":"10.151.0.5/16"}]}`)
+	if err := c.apply(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"aa", "bb", "legacy-local", "legacy-local-2"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	items := legacyRecordItems(t, c) // a repeated id would make the record invalid
+	if len(items) != 2 || items[0].ID == items[1].ID {
+		t.Fatalf("record = %+v", items)
+	}
+}
+
+func TestMeshLegacyDegradedApplyKeepsTheSameNamePanelNetwork(t *testing.T) {
+	requireLegacyKeeping(t)
+	kernel := &fakeMesh{supported: true, refuseKept: errors.New("anixcore mesh: refused")}
+	c := testMeshComponent(t, kernel, nil)
+	writeLegacySource(t, c, legacySourceJSON)
+	// A managed panel network of the kept name is held back while the kept
+	// one runs; once the kernel refuses the kept one, the panel's runs.
+	if err := c.apply(meshSnapshot(legacyMemberKind("eu", "office", "managed"))); err != nil {
+		t.Fatal(err)
+	}
+	if ids := networkIDs(lastApplied(kernel)); !reflect.DeepEqual(ids, []string{"eu"}) {
+		t.Fatalf("applied = %v", ids)
+	}
+	status, _, _ := c.status(context.Background())
+	if len(status.Networks) != 2 || !status.Networks[0].Running || hasAlert(status.Networks[0].Alerts, panel.MeshAlertLegacyNetworkUnmanaged) {
+		t.Fatalf("status = %+v", status)
+	}
+	warned := c.keptRefusalWarned
+	if warned == "" {
+		t.Fatal("the refusal was not noted")
+	}
+	c.retry()
+	if c.keptRefusalWarned != warned {
+		t.Fatalf("warned state changed: %q", c.keptRefusalWarned)
+	}
+	kernel.refuseKept = nil
+	c.retry()
+	if c.keptRefusalWarned != "" {
+		t.Fatal("the refusal state stays after the fix")
+	}
+}

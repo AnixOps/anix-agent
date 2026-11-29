@@ -129,6 +129,15 @@ func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) legacyPla
 	// A kept id is local: when a panel network uses it, the kept network
 	// gives way and is renamed, once, in the record.
 	renamed := map[string]string{}
+	// used holds the panel's ids and every stored kept id, and grows by
+	// each id given out in this round: two renamed items never share one.
+	used := make(map[string]bool, len(byID)+len(items))
+	for id := range byID {
+		used[id] = true
+	}
+	for _, other := range items {
+		used[other.ID] = true
+	}
 	for _, item := range items {
 		same, named := byName[item.Name]
 		if named && same.Kind == panel.MeshKindLegacy && !holdNow(same, nativeKeys) {
@@ -136,14 +145,8 @@ func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) legacyPla
 			continue
 		}
 		if byID[item.ID] {
-			used := make(map[string]bool, len(byID)+len(items))
-			for id := range byID {
-				used[id] = true
-			}
-			for _, other := range items {
-				used[other.ID] = true
-			}
 			item.ID = mesh.FreeLegacyID(mesh.LegacyPreferredID, used)
+			used[item.ID] = true
 			renamed[item.Name] = item.ID
 		}
 		keptNetworks = append(keptNetworks, panel.MeshNetwork{ID: item.ID, Name: item.Name, Kind: panel.MeshKindLegacy, Layered: item.Config})

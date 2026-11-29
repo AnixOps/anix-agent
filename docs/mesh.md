@@ -173,19 +173,21 @@ Agent 以非特权用户运行，所以只负责检测，停止与恢复由 root
 2. 该目录与文件属 root（0700 / 0600），以非特权用户运行的 Agent 读不了。所以由 root 一侧读取：`anix-agent mesh takeover` 在停掉任何程序**之前**读源文件，
    写出 `/var/lib/anixops-agent/mesh/legacy-kept.json`（0600，目录 0700），并把记录及其目录交给状态目录的属主，Agent 只读这个记录，不读 `/etc`。
    源文件读不出来或格式不对时，接管直接拒绝，什么都不停；先修好文件再运行。以 root 运行的 Agent 在没有记录时自己读一次，效果相同。记录已存在时再次运行 `mesh takeover` 会重新把记录及其目录交给状态目录的属主（修复属主为 root 的记录）；
-   目录是符号链接或不是目录时拒绝写入。
+   目录是符号链接或不是目录时拒绝写入；记录本身不是普通文件、是符号链接或有多个硬链接时也拒绝（读取与修复属主都一样，记录按无效处理）。
 3. 记录是 `{"version":1,"networks":[{"id","name","config"}]}`，**含网络密钥**，只在本机，不上报面板，也不出现在日志和状态里。`id` 在第一次保留时分配：
-   取 `legacy-local`，面板已有同名 `id` 的网络时依次取 `legacy-local-2`、`legacy-local-3`……，写入记录后不再改名。`id` 须为 2 到 16 位小写字母、数字或 `-`，
+   取 `legacy-local`，面板已有同名 `id` 的网络时依次取 `legacy-local-2`、`legacy-local-3`……；写入记录后只在面板网络占用它时改名（见第 6 条）。`id` 须为 2 到 16 位小写字母、数字或 `-`，
    以字母开头、不以 `-` 结尾；记录版本不是 1、条目不合法或重复都算记录无效。记录文件存在即表示已读过，之后不再读源文件；列表为空时文件也保留。
 4. 每次下发时，Agent 把面板的网络和记录里的网络合并后一起交给内核，不改动面板成员本身。保留的网络在状态里照常上报，并带告警 `legacy_network_unmanaged`，
    `detail` 为 `kept from the local installer configuration: legacy network <名称> is not delivered by the panel`。
 5. 面板之后下发同名（`name`）的网络时：只有面板项 `kind` 为 `legacy` 且内核可以运行（没有被暂缓）才取代本机项。取代期间本机项不下发（同名不能并存），但留在记录里；
    等内核状态里面板那一项 `running` 为真，才把本机项从记录中删除，告警随之消失。`running` 只表示内核已启动该网络，**不证明面板里的网络名、密钥正确**：
    面板的密钥录错时，实例照样 `running`，只是没有成员，这时记录里的本机项已经删除，节点就离开了旧网。所以录入前先在面板核对成员关系；
-   需要回退时，把该条目重新加回记录（`networks` 里加回原条目）并重启 Agent。
+   需要回退时，按顺序：先在面板修正或撤下同名的面板项（否则本机项一加回，面板项仍是 `running`，会再次取代并删除它）；
+   然后删除记录，以 root 运行 `anix-agent mesh takeover`，从 `/etc/anixops-mesh/mesh.json` 重新读取并写出记录（源文件须还在）；最后重启 Agent。
+   源文件已不在时，只能把原条目手工加回记录的 `networks`（条目含密钥，须自己有副本）并重启 Agent，同样要先处理面板项。
 6. 同名但面板项不是 `legacy`（`managed`、未指定或未知 `kind`）或被暂缓时，保留项继续下发，面板项不交给内核，其状态带告警 `legacy_network_unmanaged`，
    `detail` 为 `a local legacy network has this name; the panel's network is not applied`。保留项的 `id` 只在本机使用：面板网络占用它时，保留项让路，
-   按 `legacy-local`、`legacy-local-2`……中第一个不被面板网络和其他保留项占用的 `id` 改名一次并写回记录（其内核实例因标签变化重启一次），面板网络照常下发。
+   按 `legacy-local`、`legacy-local-2`……中第一个不被面板网络、记录内其他保留项和本轮已分配的 `id` 占用的 `id` 改名一次（同一轮里两个保留项不会得到同一个 `id`）并写回记录（其内核实例因标签变化重启一次），面板网络照常下发。
    `anix-agent mesh takeover` 不知道面板的 `id`，只写首选 `id`，冲突由 Agent 在合并时处理。
 7. 本机配置不可用时**不再暂缓**面板的网络：Agent 只下发面板的网络，并给每个面板网络加告警 `legacy_network_unmanaged`，不写记录，每分钟重试一次
    （修好文件或以 root 运行接管后即被保留）；同一错误只记一次警告日志。`detail` 按原因固定为：
@@ -194,6 +196,7 @@ Agent 以非特权用户运行，所以只负责检测，停止与恢复由 root
    - 其他读取错误：`the local legacy configuration could not be read; retrying`
 8. 内核拒绝含保留项的合并结果时，内核原文只写本地日志，Agent 立即去掉保留项、只重新下发面板的网络：成功则面板网络照常运行，保留项的状态带告警
    `legacy_network_unmanaged`，`detail` 为 `the kernel refused the kept local legacy network; it is not applied`，并每分钟重试一次（修好记录后自动带上保留项）；
+   同名的面板项（原本因保留项而不下发）此时随面板网络一起重新下发，不再带同名告警。同一状态的降级警告日志只记一次，状态变化才再记。
    第二次也失败时，状态里的错误是固定文案 `the kernel refused the mesh configuration; see the Agent log`。
 9. 安装器（`anixops-mesh.service`，进程 `anixops-mesh`）已安装时（`/etc/systemd/system/anixops-mesh.service` 或 `/etc/init.d/anixops-mesh` 存在），
    它的服务和进程自动并入接管名单：Agent 不论面板是否配置 `takeover` 都会检测它，仍在运行时按 `takeover_pending` 暂不下发，不会与它同时占用同一地址；

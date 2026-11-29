@@ -28,6 +28,15 @@
   through open descriptors, and repairs the owner of an existing record. The
   docs now say that the panel's network running does not prove its secret, and
   how to restore the kept item.
+- Mesh: the record of the kept legacy network is written through a directory
+  handle (`os.OpenRoot`): the temporary file is created, owned, renamed and
+  synced inside the checked directory, so swapping the directory for a link
+  afterwards changes nothing (`bridged.json` uses the same function). Reading
+  or repairing a record that is a link, not a regular file or has more than
+  one hard link is refused as invalid. Two kept networks renamed in one round
+  never get the same id. When the kernel refuses the kept network, a panel
+  network of the same name that it held back is applied with the others, and
+  the degrade warning is logged once per distinct state, not every minute.
 
 ## 5.0.13 - 2026-11-29
 

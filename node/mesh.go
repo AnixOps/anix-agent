@@ -63,6 +63,10 @@ type meshComponent struct {
 	legacySource string
 	legacyPath   string
 	legacyWarned string
+	// keptRefusalWarned is the state of the kept network's refusal last
+	// logged (the kernel's text and the outcome), under runMu; empty when
+	// the kernel takes the list with it.
+	keptRefusalWarned string
 	// legacyKeep keeps the local configuration into the record; nil is
 	// mesh.KeepLegacy. installerFiles tell the standalone installer is
 	// installed; nil is mesh.InstallerFiles. legacyMu serializes the
@@ -268,24 +272,43 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 		}
 		c.core.SetMeshRegion(region)
 		err = c.core.ApplyMesh(networks)
+		if err == nil || plan.kept == 0 {
+			c.keptRefusalWarned = ""
+		}
 		if err != nil && plan.kept > 0 && !errors.Is(err, vCore.ErrMeshUnsupported) {
 			// The kept network comes from the node, not the panel: the
 			// kernel's text goes to the log only.
-			c.logger().WithError(err).Warn("The kernel refused the mesh networks, a kept local legacy network among them")
+			refusal := err
 			err = errKernelRefusedKept
-			// Once more without the kept ones: the panel's networks run.
+			// Once more without the kept ones: the panel's networks run,
+			// those that a kept one held back (same name) included.
 			var panelOnly []panel.MeshNetwork
-			for _, network := range plan.submit {
+			for _, network := range plan.report {
 				if network.Layered == nil {
 					panelOnly = append(panelOnly, network)
 				}
 			}
 			panelOnly, panelHeld := c.admissible(panelOnly)
-			if retryErr := c.core.ApplyMesh(panelOnly); retryErr == nil {
-				err, networks, held, keptRefused = nil, panelOnly, panelHeld, true
-				c.logger().Warn("Applied the panel's mesh networks without the kept local legacy network; retrying with it every minute")
+			retryErr := c.core.ApplyMesh(panelOnly)
+			// Logged once for each distinct state, not on every retry.
+			state := refusal.Error() + "\x00"
+			if retryErr == nil {
+				state += "applied"
 			} else {
-				c.logger().WithError(retryErr).Warn("The kernel also refused the panel's mesh networks alone")
+				state += retryErr.Error()
+			}
+			if warn := state != c.keptRefusalWarned; warn {
+				c.keptRefusalWarned = state
+				c.logger().WithError(refusal).Warn("The kernel refused the mesh networks, a kept local legacy network among them")
+				if retryErr != nil {
+					c.logger().WithError(retryErr).Warn("The kernel also refused the panel's mesh networks alone")
+				} else {
+					c.logger().Warn("Applied the panel's mesh networks without the kept local legacy network; retrying with it every minute")
+				}
+			}
+			if retryErr == nil {
+				err, networks, held, keptRefused = nil, panelOnly, panelHeld, true
+				plan.dropped = nil // applied now: the kept network does not hold them back.
 			}
 		}
 	}
