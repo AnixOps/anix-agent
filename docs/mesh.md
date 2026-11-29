@@ -119,6 +119,8 @@ Agent 把它转成同码的告警上报，不上报 `failure` 本身。
 顶层 `platform` 是节点的操作系统，取 Go 的 `runtime.GOOS`（`linux`、`windows`、`darwin` 等），由 Agent 自己填写，内核给出的值不会覆盖它；面板据此判断哪些节点可以桥接旧网。
 
 顶层 `features` 是 Agent 的能力名单（字符串数组，没有能力时省略）；目前只有 `mesh_legacy_keep`（仅 Linux：Agent 保留本机旧网并撤下面板不再下发的旧网，见「保留本机旧网」）。该名单由 Agent 自己填写，等待分配的上报也带它。
+在 Linux 上（`mesh_legacy_keep`），面板要先看到 `platform` 与 `features` 才会下发，所以 Agent 总是上报 `mesh.status`，不论节点有没有成员 `mesh`、成员里有没有网络、内核有没有组网能力、等待分配时有没有延迟数据：
+没有网络时 `networks` 是空列表，也不带区域请求（内核继续保留它们），内核没有组网能力时只报 `platform`、`features` 与空的 `networks`，不声称任何网络。非 Linux 的节点没有成员或没有网络时仍不上报（Control 以 `not_assigned` 拒绝）。
 
 Agent 自己给出的告警码：`unsupported`（内核没有组网）、`takeover_pending`（现有组网程序仍在运行，网络暂缓启动）、
 `native_keys_unsupported`（内核不认识 `native_keys`，`managed` 网络暂不下发）、`invalid_kind`（网络 `kind` 未知，暂不下发）、`external_bridge_unsupported`（内核未列出 `mesh_external_bridge`，网络照常运行但不带 `external_bridge`）、`external_bridge_downgrade_residue`（仅 Linux。列出 `mesh_external_bridge` 的内核曾报告本节点在该网络上已应用桥接（`externalBridge` 为对象），而现在的内核没有这项能力，不会清除新内核留下的桥接规则。带这个告警的网络不再报 `external_bridge_unsupported`，也不报 `"externalBridge": null`，而是不带该键（表示未知），面板因此继续保留为桥接所做的保留。请先清除规则，或在降级前让新内核正常退出，然后删除 `/var/lib/anixops-agent/mesh/bridged.json`（Agent 自己的状态目录）。具备这项能力的内核对该网络报告 `null` 后，告警自动消失）。`paths_unsupported`（内核未列出 `mesh_paths`，网络照常运行但不应用自定义路径，`routing.paths` 下发为 `[]`）。`legacy_network_unmanaged`（仅 Linux。该网络是 Agent 从本机独立安装器配置里保留下来的旧网，面板没有下发；或面板网络与保留的旧网同名、同 `id`，面板项不下发；本机配置不可用时，所有面板网络都带这个告警，`detail` 按原因固定，`reason` 为 `config_permission`、`config_invalid`、`config_io`、`name_taken`、`kept` 或 `kernel_refused`，保留项的 `networks[].name` 为旧网名称。见「保留本机旧网」）。内核暂缓网络的原因（如 `native_keys_pending`）也作为告警上报。内核在任一网络上报告 `external_bridge_lock_held`（同一主机上另有进程持有桥接锁，可能是卡住的旧实例，其规则仍在生效）时，所有网络都不报 `"externalBridge": null`，也不加 `external_bridge_unsupported`，而是不带该键，表示未知。
@@ -204,7 +206,12 @@ Agent 以非特权用户运行，所以只负责检测，停止与恢复由 root
    第二次也失败时，状态里的错误是固定文案 `the kernel refused the mesh configuration; see the Agent log`。
 9. 告警 `legacy_network_unmanaged` 的 `alerts[].reason` 是机器可读的子代码（只有这个告警带 `reason`，其他告警没有）：
    `config_permission`（权限不足）、`config_invalid`（格式或内容无效）、`config_io`（其他读取错误）、`name_taken`（同名保留项使面板项不下发）、
-   `kept`（保留项本身）、`kernel_refused`（内核拒绝保留项）。保留项在 `networks[]` 里另带 `name`（旧网名称，不含密钥）；面板网络没有 `name`，内核自己给出的 `name` 也不会上报。
+   `kept`（保留项本身）、`kernel_refused`（内核拒绝保留项）、`port_conflict`（面板网络与保留项监听同一协议、同一端口且地址重叠，面板项不下发，见下）。保留项在 `networks[]` 里另带 `name`（旧网名称，不含密钥）；面板网络没有 `name`，内核自己给出的 `name` 也不会上报。
+9a. 端口冲突：保留项与面板网络可能监听同一端口（内核默认 11010），内核会让后启动的那个失败。合并时 Agent 按各网络的 `node.listen`（保留项取分层配置的 `node.listen`，面板网络取 `listen`）算出监听端点：
+   条目只认对象 `{"transport": "tcp"|"udp", "port": N, "address": "<ip>"}`（与内核 `ListenConfig` 一致），其他形式（如 URL 字符串）视为不可读并跳过；缺 `transport` 视为 tcp（不含 udp），缺 `port` 取默认端口 11010，端口为 0 内核会拒绝，视为不可读并跳过；缺 `address` 是通配地址，显式的 `0.0.0.0`、`::` 也按通配处理。
+   没有 `listen` 列表或列表为空的网络不监听，不算冲突。协议和端口相同、且地址重叠（有通配，或同一个 IP）才算冲突；tcp 与 udp 同端口、或互不重叠的具体 IP 不冲突。
+   冲突时保留项继续运行，面板网络不交给内核，状态带告警 `legacy_network_unmanaged`、`reason` 为 `port_conflict`，`detail` 只写端口（不含密钥），告警挂在被暂缓的面板网络 `id` 上；日志只在冲突集合变化时记一次。
+   之后的下发把端口改掉（例如改为 11012）即不再冲突，该网络随那次下发自动启动。只在面板网络与保留项之间检查；面板网络之间的冲突不处理。
 9. 安装器（`anixops-mesh.service`，进程 `anixops-mesh`）已安装时（`/etc/systemd/system/anixops-mesh.service` 或 `/etc/init.d/anixops-mesh` 存在），
    它的服务和进程自动并入接管名单：Agent 不论面板是否配置 `takeover` 都会检测它，仍在运行时按 `takeover_pending` 暂不下发，不会与它同时占用同一地址；
    `anix-agent mesh takeover` 也会自动停掉它并在输出中说明。停止仍只由 root 执行。

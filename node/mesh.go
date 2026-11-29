@@ -98,6 +98,12 @@ type meshComponent struct {
 	legacyAlert string
 	// legacyAlertReason is the reason code of legacyAlert.
 	legacyAlertReason string
+	// droppedReason is the alert reason of a dropped panel network that is
+	// not name_taken (port_conflict), by id.
+	droppedReason map[string]string
+	// portWarned is the port conflicts last logged (under runMu); empty
+	// for none.
+	portWarned string
 	// keptRefused: the kernel refused the list with the kept networks and
 	// runs the panel's alone.
 	keptRefused bool
@@ -321,7 +327,7 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 			}
 			if retryErr == nil {
 				err, networks, held, keptRefused = nil, panelOnly, panelHeld, true
-				plan.dropped = nil // applied now: the kept network does not hold them back.
+				plan.dropped, plan.droppedReason = nil, nil // applied now: the kept network does not hold them back.
 			}
 		}
 	}
@@ -331,6 +337,7 @@ func (c *meshComponent) run(member *panel.Mesh) error {
 	c.mu.Lock()
 	c.member, c.err, c.took, c.held = member, err, took, held
 	c.merged, c.keptIDs, c.dropped, c.replaced, c.legacyAlert, c.legacyAlertReason, c.keptRefused = merged, plan.keptIDs, plan.dropped, plan.replaced, plan.alert, plan.alertReason, keptRefused
+	c.droppedReason = plan.droppedReason
 	c.mu.Unlock()
 	if err == nil && len(networks) > 0 {
 		c.logger().WithField("networks", len(networks)).Info("Applied the mesh networks")
@@ -359,21 +366,26 @@ func (c *meshComponent) admissible(networks []panel.MeshNetwork) ([]panel.MeshNe
 }
 
 // status is the report payload now and the region requests the kernel
-// holds. ok is false while the node is in no region (no member, or one
-// without networks): Control refuses that node's reports (not_assigned),
-// so none go, and the kernel keeps its region requests. A node waiting
-// for its region reports only its latencies (waitingStatus).
+// holds. Where the Agent keeps the local legacy network (legacyKeeping) ok
+// is always true: the panel waits for platform and features
+// (mesh_legacy_keep) before it delivers anything, so a node in no region
+// (no member, or one without networks) still reports them, with no
+// networks and no region requests (the kernel keeps those). Elsewhere ok
+// is false for such a node: Control refuses its reports (not_assigned). A
+// node waiting for its region reports its latencies as well
+// (waitingStatus).
 func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, requests []panel.MeshRegionRequest, ok bool) {
 	c.mu.Lock()
 	member, applyErr, took, held := c.member, c.err, c.took, c.held
 	networks, keptIDs, dropped, legacyAlert, legacyReason, keptRefused := c.merged, c.keptIDs, c.dropped, c.legacyAlert, c.legacyAlertReason, c.keptRefused
+	droppedReason := c.droppedReason
 	c.mu.Unlock()
 	status = panel.MeshStatus{Networks: []panel.MeshNetworkStatus{}, Takeover: took, Platform: meshPlatform}
 	if legacyKeeping {
 		status.Features = []string{panel.MeshFeatureLegacyKeep}
 	}
 	if member == nil {
-		return status, nil, false
+		return status, nil, legacyKeeping
 	}
 	// Without a panel network Control refuses reports (not_assigned),
 	// so a kept local network alone is not reported either.
@@ -458,7 +470,11 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 			entry = panel.MeshNetworkStatus{ID: network.ID, Peers: []panel.MeshPeerStatus{}}
 			switch {
 			case notGiven:
-				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: dropped[network.ID], Reason: panel.MeshLegacyReasonNameTaken}}
+				reason := panel.MeshLegacyReasonNameTaken
+				if other := droppedReason[network.ID]; other != "" {
+					reason = other
+				}
+				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: dropped[network.ID], Reason: reason}}
 			case keptRefused && keptIDs[network.ID]:
 				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyDetailRefused, Reason: panel.MeshLegacyReasonKernelRefused}}
 			case applyErr == nil && held[network.ID]:
@@ -551,18 +567,19 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 
 // waitingStatus is the report of a node Control added without a region
 // (a member with no networks and a region object): Control places it by
-// the latencies its kernel measured, so the status goes with only
-// region_probe once the kernel reports a round. ok is false otherwise
-// (no region object, a kernel without mesh_region_probe, a failed read, or
-// no round yet), as for a node in no region. A waiting node holds no
+// the latencies its kernel measured, so the status goes with region_probe
+// once the kernel reports a round. Otherwise (no region object, a kernel
+// without mesh_region_probe, a failed read, or no round yet) the status
+// goes without it where the Agent keeps the local legacy network, and not
+// at all elsewhere, as for a node in no region. A waiting node holds no
 // network, so it has no region requests to send.
 func (c *meshComponent) waitingStatus(ctx context.Context, member *panel.Mesh, status panel.MeshStatus) (panel.MeshStatus, []panel.MeshRegionRequest, bool) {
 	if len(member.Region) == 0 || string(member.Region) == "null" || !c.core.MeshSupported() || !c.core.MeshRegionProbeSupported() {
-		return status, nil, false
+		return status, nil, legacyKeeping
 	}
 	state, err := c.core.MeshStatus(ctx)
 	if err != nil || len(state.RegionProbe) == 0 || string(state.RegionProbe) == "null" {
-		return status, nil, false
+		return status, nil, legacyKeeping
 	}
 	status.InstanceID = state.InstanceID
 	status.RegionProbe = state.RegionProbe

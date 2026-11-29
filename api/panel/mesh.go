@@ -319,7 +319,8 @@ const (
 	// Agent kept from the node's local configuration because the panel does
 	// not deliver it; also raised on a panel network that clashes with it
 	// (same name or id, which is then not applied), and on every panel
-	// network while that local configuration cannot be used.
+	// network while that local configuration cannot be used, or listens on
+	// a port the kept network uses (reason port_conflict).
 	MeshAlertLegacyNetworkUnmanaged = "legacy_network_unmanaged"
 )
 
@@ -342,6 +343,10 @@ const (
 	MeshLegacyReasonNameTaken        = "name_taken"
 	MeshLegacyReasonKept             = "kept"
 	MeshLegacyReasonKernelRefused    = "kernel_refused"
+	// MeshLegacyReasonPortConflict: the panel network listens on a port a
+	// kept local legacy network uses, so it is not applied until the port
+	// differs.
+	MeshLegacyReasonPortConflict = "port_conflict"
 )
 
 // MeshTakeoverResult says what the takeover found and stopped.
