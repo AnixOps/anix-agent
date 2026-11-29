@@ -11,6 +11,18 @@
   `reason` (`config_permission`, `config_invalid`, `config_io`, `name_taken`,
   `kept`, `kernel_refused`), and a network kept from the node's local
   configuration reports its `name` (never the secret).
+- Mesh: `mesh.status` carries `features: ["mesh_legacy_keep"]` on Linux, so
+  the panel can tell an Agent that keeps the local legacy network.
+- Mesh: a legacy network the panel delivered and then stops delivering is
+  retired: its name goes into the kept-network record (`retired`, with
+  `delivered` tracking the names across restarts), the installer's local
+  copy is no longer kept or merged back, and a root Agent removes the
+  installer's file when it holds that network. Delivering the name again
+  clears the retirement.
+
+### Changed
+
+- Mesh: the `kept` alert's `detail` is now only the network name.
 
 ### Fixed
 

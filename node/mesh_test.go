@@ -965,6 +965,28 @@ func TestMeshStatusCarriesThePlatform(t *testing.T) {
 	}
 }
 
+func TestMeshStatusCarriesTheFeatures(t *testing.T) {
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	if err := c.apply(meshSnapshot(meshMember)); err != nil {
+		t.Fatal(err)
+	}
+	status, _, _ := c.status(context.Background())
+	payload, _ := json.Marshal(status)
+	has := strings.Contains(string(payload), `"features":["mesh_legacy_keep"]`)
+	if has != legacyKeeping {
+		t.Fatalf("payload = %s", payload)
+	}
+}
+
+func TestMeshStatusCarriesTheFeaturesWithoutAMember(t *testing.T) {
+	c := testMeshComponent(t, &fakeMesh{supported: true}, nil)
+	status, _, _ := c.status(context.Background())
+	if legacyKeeping && !reflect.DeepEqual(status.Features, []string{"mesh_legacy_keep"}) {
+		t.Fatalf("features = %v", status.Features)
+	}
+}
+
 func TestMeshStatusCarriesTheRegionProbe(t *testing.T) {
 	probe := json.RawMessage(`{"measured_at":null,"regions":[]}`)
 	kernel := &fakeMesh{supported: true, regionProbe: true, probe: probe}

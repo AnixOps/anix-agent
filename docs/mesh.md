@@ -118,6 +118,8 @@ Agent 把它转成同码的告警上报，不上报 `failure` 本身。
 
 顶层 `platform` 是节点的操作系统，取 Go 的 `runtime.GOOS`（`linux`、`windows`、`darwin` 等），由 Agent 自己填写，内核给出的值不会覆盖它；面板据此判断哪些节点可以桥接旧网。
 
+顶层 `features` 是 Agent 的能力名单（字符串数组，没有能力时省略）；目前只有 `mesh_legacy_keep`（仅 Linux：Agent 保留本机旧网并撤下面板不再下发的旧网，见「保留本机旧网」）。该名单由 Agent 自己填写，等待分配的上报也带它。
+
 Agent 自己给出的告警码：`unsupported`（内核没有组网）、`takeover_pending`（现有组网程序仍在运行，网络暂缓启动）、
 `native_keys_unsupported`（内核不认识 `native_keys`，`managed` 网络暂不下发）、`invalid_kind`（网络 `kind` 未知，暂不下发）、`external_bridge_unsupported`（内核未列出 `mesh_external_bridge`，网络照常运行但不带 `external_bridge`）、`external_bridge_downgrade_residue`（仅 Linux。列出 `mesh_external_bridge` 的内核曾报告本节点在该网络上已应用桥接（`externalBridge` 为对象），而现在的内核没有这项能力，不会清除新内核留下的桥接规则。带这个告警的网络不再报 `external_bridge_unsupported`，也不报 `"externalBridge": null`，而是不带该键（表示未知），面板因此继续保留为桥接所做的保留。请先清除规则，或在降级前让新内核正常退出，然后删除 `/var/lib/anixops-agent/mesh/bridged.json`（Agent 自己的状态目录）。具备这项能力的内核对该网络报告 `null` 后，告警自动消失）。`paths_unsupported`（内核未列出 `mesh_paths`，网络照常运行但不应用自定义路径，`routing.paths` 下发为 `[]`）。`legacy_network_unmanaged`（仅 Linux。该网络是 Agent 从本机独立安装器配置里保留下来的旧网，面板没有下发；或面板网络与保留的旧网同名、同 `id`，面板项不下发；本机配置不可用时，所有面板网络都带这个告警，`detail` 按原因固定，`reason` 为 `config_permission`、`config_invalid`、`config_io`、`name_taken`、`kept` 或 `kernel_refused`，保留项的 `networks[].name` 为旧网名称。见「保留本机旧网」）。内核暂缓网络的原因（如 `native_keys_pending`）也作为告警上报。内核在任一网络上报告 `external_bridge_lock_held`（同一主机上另有进程持有桥接锁，可能是卡住的旧实例，其规则仍在生效）时，所有网络都不报 `"externalBridge": null`，也不加 `external_bridge_unsupported`，而是不带该键，表示未知。
 
@@ -176,11 +178,11 @@ Agent 以非特权用户运行，所以只负责检测，停止与恢复由 root
    写出 `/var/lib/anixops-agent/mesh/legacy-kept.json`（0600，目录 0700），并把记录及其目录交给状态目录的属主，Agent 只读这个记录，不读 `/etc`。
    源文件读不出来或格式不对时，接管直接拒绝，什么都不停；先修好文件再运行。以 root 运行的 Agent 在没有记录时自己读一次，效果相同。记录已存在时再次运行 `mesh takeover` 会重新把记录及其目录交给状态目录的属主（修复属主为 root 的记录）；
    目录是符号链接或不是目录时拒绝写入；记录本身不是普通文件、是符号链接或有多个硬链接时也拒绝（读取与修复属主都一样，记录按无效处理）。
-3. 记录是 `{"version":1,"networks":[{"id","name","config"}]}`，**含网络密钥**，只在本机，不上报面板，也不出现在日志和状态里。`id` 在第一次保留时分配：
+3. 记录是 `{"version":1,"networks":[{"id","name","config"}],"retired":[],"delivered":[]}`（后两项可省略，见第 11 条），**含网络密钥**，只在本机，不上报面板，也不出现在日志和状态里。`id` 在第一次保留时分配：
    取 `legacy-local`，面板已有同名 `id` 的网络时依次取 `legacy-local-2`、`legacy-local-3`……；写入记录后只在面板网络占用它时改名（见第 6 条）。`id` 须为 2 到 16 位小写字母、数字或 `-`，
    以字母开头、不以 `-` 结尾；记录版本不是 1、条目不合法或重复都算记录无效。记录文件存在即表示已读过，之后不再读源文件；列表为空时文件也保留。
 4. 每次下发时，Agent 把面板的网络和记录里的网络合并后一起交给内核，不改动面板成员本身。保留的网络在状态里照常上报，并带告警 `legacy_network_unmanaged`，
-   `detail` 为 `kept from the local installer configuration: legacy network <名称> is not delivered by the panel`。
+   `detail` 只有旧网名称，没有其他文字，也不含密钥（含义由 `reason` 为 `kept` 表达）。
 5. 面板之后下发同名（`name`）的网络时：只有面板项 `kind` 为 `legacy` 且内核可以运行（没有被暂缓）才取代本机项。取代期间本机项不下发（同名不能并存），但留在记录里；
    等内核状态里面板那一项 `running` 为真，才把本机项从记录中删除，告警随之消失。`running` 只表示内核已启动该网络，**不证明面板里的网络名、密钥正确**：
    面板的密钥录错时，实例照样 `running`，只是没有成员，这时记录里的本机项已经删除，节点就离开了旧网。所以录入前先在面板核对成员关系；
@@ -208,7 +210,12 @@ Agent 以非特权用户运行，所以只负责检测，停止与恢复由 root
    `anix-agent mesh takeover` 也会自动停掉它并在输出中说明。停止仍只由 root 执行。
 10. 要重新读取源文件：删除 `legacy-kept.json`（Agent 或下一次 `mesh takeover` 会重读）。要让节点有意离开这个旧网：编辑记录，删掉对应条目
     （文件保留，`networks` 为空列表），然后重启 Agent。
-11. 面板没有为节点下发组网成员时，Agent 不读本机配置，也不下发保留的网络；面板成员没有网络时，保留的网络照常下发，但面板不接收这类节点的上报，因此不上报。
+11. 旧网撤下：面板曾下发的 `kind` 为 `legacy` 的网络之后不再下发时，Agent 把它的名称写入记录的 `retired`（名称列表，去重、排序，至多 64 个；没有记录时先建一个 `networks` 为空的记录）。
+    「曾下发」取自 Agent 内存里上一次应用的面板旧网名称，并持久化在记录的 `delivered`（只存名称，集合变化时更新），所以下发与撤下之间重启也照样撤下；取代了保留项的面板旧网同样算已下发。只有 `kind` 为 `legacy` 的面板网络计入。
+    `retired` 里的名称：合并时不再保留同名项（记录里有也不下发），`mesh takeover` 与 Agent 读取源文件时同样不保留该名称的源网络，因此安装器留下的本机副本不会在之后的接管里被并回。
+    面板之后再次下发同名网络时，该名称从 `retired` 移除（重新进入下发集合）。以 root 运行时，源文件 `/etc/anixops-mesh/mesh.json` 若保存的就是该撤下的旧网（同名、`kind` 为 `legacy`），Agent 删除该文件并记日志；
+    非 root 时读不了该文件，只记一次日志，说明安装器的本机副本仍在并被忽略。要撤销撤下：编辑记录，从 `retired` 里删掉该名称并重启 Agent（记录里的保留项和源文件须还在才会再被保留；root 已删除的源文件需另行恢复）。
+12. 面板没有为节点下发组网成员时，Agent 不读本机配置，也不下发保留的网络；面板成员没有网络时，保留的网络照常下发，但面板不接收这类节点的上报，因此不上报。
 
 ## 后续（不在本版）
 

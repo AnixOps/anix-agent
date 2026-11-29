@@ -3,10 +3,12 @@ package mesh
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -459,5 +461,53 @@ func TestWriteAtomicLeavesOnlyTheFile(t *testing.T) {
 	}
 	if info, _ := os.Stat(path); info.Mode().Perm() != 0o600 {
 		t.Fatalf("mode = %v", info.Mode())
+	}
+}
+
+func TestRemoveRetiredSource(t *testing.T) {
+	source := writeSource(t, legacySourceJSON)
+	if name, err := RemoveRetiredSource(source, []string{"other"}); err != nil || name != "" {
+		t.Fatalf("other: %q, %v", name, err)
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Fatalf("source: %v", err)
+	}
+	if name, err := RemoveRetiredSource(source, []string{"office"}); err != nil || name != "office" {
+		t.Fatalf("office: %q, %v", name, err)
+	}
+	if _, err := os.Stat(source); !os.IsNotExist(err) {
+		t.Fatalf("source remains: %v", err)
+	}
+	if name, err := RemoveRetiredSource(source, []string{"office"}); err != nil || name != "" {
+		t.Fatalf("absent: %q, %v", name, err)
+	}
+}
+
+func TestLegacyStateKeepsRetiredAndDeliveredNames(t *testing.T) {
+	record := filepath.Join(t.TempDir(), "mesh", "legacy-kept.json")
+	state := LegacyState{Retired: []string{"b", "a", "b", ""}, Delivered: []string{"z"}}
+	if err := WriteLegacyState(record, state); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadLegacyState(record)
+	if err != nil || !reflect.DeepEqual(got.Retired, []string{"a", "b"}) || !reflect.DeepEqual(got.Delivered, []string{"z"}) || len(got.Networks) != 0 {
+		t.Fatalf("state = %+v, %v", got, err)
+	}
+	// A record without the names loads too.
+	if err := WriteLegacyRecord(record, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := LoadLegacyState(record); err != nil || got.Retired != nil || got.Delivered != nil {
+		t.Fatalf("state = %+v, %v", got, err)
+	}
+}
+
+func TestNormalizeLegacyNamesIsBounded(t *testing.T) {
+	var names []string
+	for i := 0; i < 100; i++ {
+		names = append(names, fmt.Sprintf("n%03d", i))
+	}
+	if got := NormalizeLegacyNames(names); len(got) != 64 {
+		t.Fatalf("len = %d", len(got))
 	}
 }

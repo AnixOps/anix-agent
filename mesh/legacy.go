@@ -85,6 +85,65 @@ type KeptLegacy struct {
 type legacyRecord struct {
 	Version  int          `json:"version"`
 	Networks []KeptLegacy `json:"networks"`
+	// Retired are the names of the legacy networks the panel delivered and
+	// stopped delivering: a network of such a name is never kept again.
+	Retired []string `json:"retired,omitempty"`
+	// Delivered are the names of the legacy networks the panel delivers.
+	Delivered []string `json:"delivered,omitempty"`
+}
+
+// LegacyState is the content of the record.
+type LegacyState struct {
+	Networks  []KeptLegacy
+	Retired   []string
+	Delivered []string
+}
+
+// legacyNamesLimit bounds the retired and the delivered names each.
+const legacyNamesLimit = 64
+
+// NormalizeLegacyNames answers names without empty or repeated entries,
+// sorted and cut to the first 64.
+func NormalizeLegacyNames(names []string) []string {
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if name != "" {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	if len(out) > legacyNamesLimit {
+		out = out[:legacyNamesLimit]
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// RunningAsRoot tells whether the process runs as root.
+func RunningAsRoot() bool { return geteuid() == 0 }
+
+// RemoveRetiredSource removes the installer's configuration at source when
+// it holds a legacy network whose name is in names, and answers that name.
+// It answers "" and no error when the file is absent, holds another
+// network, or is not a legacy one.
+func RemoveRetiredSource(source string, names []string) (string, error) {
+	item, err := ReadLegacySource(source)
+	if errors.Is(err, fs.ErrNotExist) || (err == nil && item == nil) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !slices.Contains(names, item.Name) {
+		return "", nil
+	}
+	if err := os.Remove(source); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", ioError(err)
+	}
+	return item.Name, nil
 }
 
 // InstallerInstalled tells whether one of files exists; nil files are
@@ -251,45 +310,59 @@ func normalizeLegacy(data []byte) (json.RawMessage, string, error) {
 // that matches fs.ErrNotExist; a permission error matches
 // ErrLegacyPermission, a record that is not valid ErrLegacyInvalid.
 func LoadLegacyRecord(path string) ([]KeptLegacy, error) {
+	state, err := LoadLegacyState(path)
+	if err != nil {
+		return nil, err
+	}
+	return state.Networks, nil
+}
+
+// LoadLegacyState reads the whole record at path, with the errors of
+// LoadLegacyRecord. A record without retired and delivered names is valid.
+func LoadLegacyState(path string) (LegacyState, error) {
 	file, err := openRecord(path)
 	if err != nil {
-		return nil, ioError(err)
+		return LegacyState{}, ioError(err)
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, legacySourceLimit+1))
 	if err != nil {
-		return nil, ioError(err)
+		return LegacyState{}, ioError(err)
 	}
 	if len(data) > legacySourceLimit {
-		return nil, invalid("%s is larger than %d bytes", path, legacySourceLimit)
+		return LegacyState{}, invalid("%s is larger than %d bytes", path, legacySourceLimit)
 	}
 	var record legacyRecord
 	if err := json.Unmarshal(data, &record); err != nil {
-		return nil, invalid("%s: the record of kept legacy networks cannot be decoded", path)
+		return LegacyState{}, invalid("%s: the record of kept legacy networks cannot be decoded", path)
 	}
 	if record.Version != legacyRecordVersion {
-		return nil, invalid("%s: unsupported record version %d", path, record.Version)
+		return LegacyState{}, invalid("%s: unsupported record version %d", path, record.Version)
 	}
 	ids, names := map[string]bool{}, map[string]bool{}
 	for i := range record.Networks {
 		item := &record.Networks[i]
 		if !ValidLegacyID(item.ID) {
-			return nil, invalid("%s: kept network id %q is invalid", path, item.ID)
+			return LegacyState{}, invalid("%s: kept network id %q is invalid", path, item.ID)
 		}
 		config, name, err := normalizeLegacy(item.Config)
 		if err != nil {
-			return nil, fmt.Errorf("%s: kept network %s: %w", path, item.ID, err)
+			return LegacyState{}, fmt.Errorf("%s: kept network %s: %w", path, item.ID, err)
 		}
 		if config == nil || name != item.Name {
-			return nil, invalid("%s: kept network %s is not a legacy network of its name", path, item.ID)
+			return LegacyState{}, invalid("%s: kept network %s is not a legacy network of its name", path, item.ID)
 		}
 		if ids[item.ID] || names[item.Name] {
-			return nil, invalid("%s: kept network %s is repeated", path, item.ID)
+			return LegacyState{}, invalid("%s: kept network %s is repeated", path, item.ID)
 		}
 		ids[item.ID], names[item.Name] = true, true
 		item.Config = config
 	}
-	return record.Networks, nil
+	return LegacyState{
+		Networks:  record.Networks,
+		Retired:   NormalizeLegacyNames(record.Retired),
+		Delivered: NormalizeLegacyNames(record.Delivered),
+	}, nil
 }
 
 // openRecord opens the record without following a link and requires a
@@ -321,11 +394,25 @@ func WriteLegacyRecord(path string, items []KeptLegacy) error {
 	return writeLegacyRecord(path, items, nil)
 }
 
+// WriteLegacyState writes the whole record.
+func WriteLegacyState(path string, state LegacyState) error {
+	return writeLegacyState(path, state, nil)
+}
+
 func writeLegacyRecord(path string, items []KeptLegacy, own *owner) error {
-	if items == nil {
-		items = []KeptLegacy{}
+	return writeLegacyState(path, LegacyState{Networks: items}, own)
+}
+
+func writeLegacyState(path string, state LegacyState, own *owner) error {
+	if state.Networks == nil {
+		state.Networks = []KeptLegacy{}
 	}
-	data, err := json.Marshal(legacyRecord{Version: legacyRecordVersion, Networks: items})
+	data, err := json.Marshal(legacyRecord{
+		Version:   legacyRecordVersion,
+		Networks:  state.Networks,
+		Retired:   NormalizeLegacyNames(state.Retired),
+		Delivered: NormalizeLegacyNames(state.Delivered),
+	})
 	if err != nil {
 		return err
 	}

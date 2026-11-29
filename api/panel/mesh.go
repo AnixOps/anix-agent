@@ -193,7 +193,14 @@ type MeshStatus struct {
 	// linux, windows, darwin, ...), so the panel can tell which nodes may
 	// bridge a legacy network.
 	Platform string `json:"platform,omitempty"`
+	// Features are the capabilities of this Agent, by name; left out when
+	// it has none.
+	Features []string `json:"features,omitempty"`
 }
+
+// MeshFeatureLegacyKeep: the Agent keeps a node's local legacy network and
+// retires one the panel stops delivering.
+const MeshFeatureLegacyKeep = "mesh_legacy_keep"
 
 // MeshNetworkStatus is one network as the core runs it. The core answers
 // it with Tag; the report carries ID.
