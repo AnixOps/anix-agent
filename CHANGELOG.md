@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 5.0.14 - 2026-11-29
+
 ### Added
 
 - Mesh: the kernel's per-network `hostGroups[]` status (`cidr`, `role`,
