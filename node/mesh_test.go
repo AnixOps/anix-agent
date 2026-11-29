@@ -814,6 +814,56 @@ func TestMeshLeavesBridgeStateUnknownWhileTheLockIsHeld(t *testing.T) {
 	}
 }
 
+// external_bridge_cleanup_failed counts like external_bridge_lock_held: the
+// kernel's start-up cleanup failed, rules may still apply, so a network
+// with no bridged.json record gets no synthesised null, whether the alert
+// is node-level or on a network. Without either alert the null stays.
+func TestMeshTreatsFailedBridgeCleanupLikeTheHeldLock(t *testing.T) {
+	failed := []panel.MeshAlert{{Code: panel.MeshAlertExternalBridgeCleanupFailed, Detail: "bridge cleanup failed"}}
+	member := `,"mesh":{"networks":[` +
+		`{"id":"cn","name":"mesh-cn","secret":"s","secure_mode":true,"address":"10.150.0.5/16","native_keys":[]},` +
+		`{"id":"eu","name":"mesh-eu","secret":"s","secure_mode":true,"address":"10.151.0.5/16","native_keys":[]}]}`
+	bridges := func(kernel *fakeMesh) string {
+		t.Helper()
+		c := testMeshComponent(t, kernel, nil)
+		if err := c.apply(meshSnapshot(member)); err != nil {
+			t.Fatal(err)
+		}
+		status, _, _ := c.status(context.Background())
+		var out []string
+		for _, network := range status.Networks {
+			if hasAlert(network.Alerts, panel.MeshAlertExternalBridgeUnsupported) {
+				out = append(out, network.ID+":U")
+			}
+			entry, err := json.Marshal(network)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, after, found := strings.Cut(string(entry), `"externalBridge":`); found {
+				out = append(out, network.ID+":"+after[:4])
+			} else {
+				out = append(out, network.ID+":-")
+			}
+		}
+		return strings.Join(out, " ")
+	}
+	if got := bridges(&fakeMesh{supported: true, nodeAlerts: failed}); got != "cn:- eu:-" {
+		t.Fatalf("top-level alert: %s", got)
+	}
+	if got := bridges(&fakeMesh{supported: true, alerts: map[string][]panel.MeshAlert{"eu": failed}}); got != "cn:- eu:-" {
+		t.Fatalf("alert on one network: %s", got)
+	}
+	// A null the kernel gives itself is dropped as well.
+	null := json.RawMessage("null")
+	if got := bridges(&fakeMesh{supported: true, nodeAlerts: failed, bridges: map[string]json.RawMessage{"cn": null, "eu": null}}); got != "cn:- eu:-" {
+		t.Fatalf("kernel null: %s", got)
+	}
+	// Neither alert: the null is synthesised as before.
+	if got := bridges(&fakeMesh{supported: true}); got != "cn:null eu:null" {
+		t.Fatalf("no alert: %s", got)
+	}
+}
+
 // The kernel repeats external_bridge_lock_held in its node-level alerts,
 // so the lock shows while the kernel runs no network: here every network
 // is held back (the kernel does not take native_keys) and none reports
