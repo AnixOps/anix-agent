@@ -12,8 +12,9 @@ them after the code is replaced.
 
 ## `release.yml` ("Build and Release")
 
-Triggers: manual dispatch; push to `main` and tags `v*`; pull requests to
-`main`. Default permissions `contents: read`. Concurrency: per workflow,
+Triggers: manual dispatch; tags `v*`; pull requests to `main`; merge queue
+(`merge_group`). Pushes to `main` do not re-run it.
+Default permissions `contents: read`. Concurrency: per workflow,
 pull requests grouped by ref with cancel-in-progress, every other run in
 its own group (`github.run_id`). Workflow env
 `ANIXOPS_OFFICIAL_PUBLIC_KEY: 'jW26nr2tbthASoeq6RmIpx8Ah+uhPNIv9V1ewRVb1VE='`
