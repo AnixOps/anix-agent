@@ -91,6 +91,10 @@ type Manager struct {
 	// the client certificate. Set it when Binary supports it
 	// (anxmtls.Supports with anxmtls.ServerMarker).
 	MTLS bool
+	// PrivateTargets: Binary takes --private-target (PrivateTargetsMarker).
+	// Without it the private targets of the plan are not passed on and
+	// stay refused.
+	PrivateTargets bool
 
 	mu      sync.Mutex
 	servers map[listener]*server
@@ -289,7 +293,8 @@ func (m *Manager) newServer(l listener) *server {
 	}
 	return &server{
 		listener: l, binary: m.Binary, key: filepath.Join(m.Dir, keyFile), launch: launch, connect: connect, mtls: m.MTLS,
-		wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
+		privateTargets: m.PrivateTargets,
+		wake:           make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
 	}
 }
 
@@ -301,6 +306,8 @@ type server struct {
 	launch   Launcher
 	connect  Connector
 	mtls     bool
+	// privateTargets: the binary takes --private-target.
+	privateTargets bool
 
 	mu sync.Mutex
 	// wanted are the accepts the process serves.
@@ -484,6 +491,15 @@ func (s *server) serve() error {
 		args = append(args, "--listen", jacket)
 	}
 	args = append(args, s.listener.args()...)
+	if targets := s.listener.PrivateTargets; targets != "" {
+		if !s.privateTargets {
+			s.logger().Warn("This anx-server does not take --private-target: the plan's private targets stay refused")
+		} else {
+			for _, target := range strings.Split(targets, ",") {
+				args = append(args, "--private-target", target)
+			}
+		}
+	}
 	process, err := s.launch(s.binary, args)
 	if err != nil {
 		return fmt.Errorf("start: %w", err)

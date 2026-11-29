@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,6 +64,9 @@ type Accept struct {
 	// the egress keeps them toward ReverseDial, a relay hop accepts them on
 	// ReverseListen.
 	ReverseQUIC, ReverseFakeTCP bool
+	// PrivateTargets are the host:port targets accepted traffic may reach
+	// although they are private (Forwarding.private_targets).
+	PrivateTargets []string
 }
 
 // ReverseCarriers answers whether a reverse transport's carrier order
@@ -163,6 +167,9 @@ func Accepts(plan *networkv1.NetworkPlan) ([]Accept, error) {
 				}
 				accept.Sources = append(accept.Sources, address.Unmap())
 			}
+			for _, target := range forwarding.GetPrivateTargets() {
+				accept.PrivateTargets = append(accept.PrivateTargets, net.JoinHostPort(target.GetAddress(), strconv.FormatUint(uint64(target.GetPort()), 10)))
+			}
 		}
 		accepts = append(accepts, accept)
 	}
@@ -232,6 +239,9 @@ type listener struct {
 	// ReverseQUIC / ReverseFakeTCP: the quic / faketcp dial-backs, accepted
 	// on ReverseListen or, with no ReverseListen, dialed by the egress.
 	ReverseQUIC, ReverseFakeTCP bool
+	// PrivateTargets are its transports' private targets, sorted and
+	// comma-joined (--private-target each): a change restarts the process.
+	PrivateTargets string
 }
 
 func (a Accept) listener() listener {
@@ -359,5 +369,15 @@ func group(accepts []Accept) (map[listener][]Accept, error) {
 			owners[address] = l
 		}
 	}
-	return groups, nil
+	out := make(map[listener][]Accept, len(groups))
+	for l, accepts := range groups {
+		var targets []string
+		for _, accept := range accepts {
+			targets = append(targets, accept.PrivateTargets...)
+		}
+		sort.Strings(targets)
+		l.PrivateTargets = strings.Join(slices.Compact(targets), ",")
+		out[l] = accepts
+	}
+	return out, nil
 }

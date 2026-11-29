@@ -4,6 +4,13 @@
 
 ### Added
 
+- Network plans: a transport's `Forwarding.private_targets` (the targets of
+  routes that allow private targets, from Control) reach the anx-server that
+  accepts it as one `--private-target host:port` each, the union over the
+  transports that share the process; a changed set restarts that process.
+  An anx-server binary without `--private-target` gets none and logs a
+  warning, so those targets stay refused as before.
+
 - Intranet mesh, region: the Agent passes the `region` object of the `mesh`
   member unchanged as the top-level `region` of `PUT /v1/mesh` (and on replay
   after a kernel restart), only to a kernel that lists `mesh_region_probe`;
