@@ -95,7 +95,7 @@ type client struct {
 	// takes external_bridge, meshPaths whether it applies routing.paths,
 	// meshRegionProbe whether it takes the top-level region.
 	mesh, meshDNS, meshResolverAddress, meshHostGroups, meshExternalBridge, meshPaths, meshRegionRequests, meshNativeKeys, meshRegionProbe, meshRegionRequestState, meshRegionInfo atomic.Bool
-	meshAddressAllocations atomic.Bool
+	meshAddressAllocations                                                                                                                                                         atomic.Bool
 	// meshFeatures are the mesh capabilities of the last status answer,
 	// already bounded (meshKernelFeatures).
 	meshFeatures atomic.Pointer[[]string]

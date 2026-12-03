@@ -272,7 +272,7 @@ func (c *Core) DoneMeshRegionRequest(ctx context.Context, id string) error {
 // meshSections are the optional parts of a network the kernel takes.
 type meshSections struct {
 	dns, dnsResolver, hostGroups, externalBridge, nativeKeys, paths, regionRequest, regionInfo bool
-	addressAllocations                                                                       bool
+	addressAllocations                                                                         bool
 }
 
 // meshBody is the PUT /v1/mesh body of networks: each flat network of the
