@@ -798,6 +798,64 @@ func TestMeshRegionInfoOnlyOnManagedNetworks(t *testing.T) {
 	}
 }
 
+func TestMeshAddressAllocationsRequireCapabilityAndManagedKind(t *testing.T) {
+	api, server := newFakeAPI(t)
+	api.features = []string{meshFeature, meshNativeKeysFeature}
+	core := externalCore(t, server)
+	t.Cleanup(func() { _ = core.Close() })
+
+	managed := testMeshNetwork()
+	managed.ID, managed.Kind = "cn", panel.MeshKindManaged
+	managed.AddressAllocations = json.RawMessage(`{"subnet":"10.150.0.0/16","valid_until":1796335200,"entries":[{"address":"10.150.0.9","allocated":false}]}`)
+	legacy, unset := managed, managed
+	legacy.ID, legacy.Kind = "old", panel.MeshKindLegacy
+	unset.ID, unset.Kind = "default", ""
+	kept := panel.MeshNetwork{ID: "legacy-local", Kind: panel.MeshKindLegacy, Layered: json.RawMessage(
+		`{"config_version":1,"address_allocations":` + string(managed.AddressAllocations) + `}`,
+	)}
+	if err := core.ApplyMesh([]panel.MeshNetwork{managed, legacy, unset, kept}); err != nil {
+		t.Fatal(err)
+	}
+	last := func() []any { return api.mesh[len(api.mesh)-1]["networks"].([]any) }
+	assertOmitted := func(networks []any) {
+		t.Helper()
+		for _, item := range networks {
+			if _, ok := item.(map[string]any)["address_allocations"]; ok {
+				t.Fatalf("address_allocations present in network %v", item)
+			}
+		}
+	}
+	assertOmitted(last())
+	api.features = append(api.features, meshAddressAllocationsFeature)
+	if err := core.client.status(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.replay(); err != nil {
+		t.Fatal(err)
+	}
+	networks := last()
+	if len(networks) != 4 {
+		t.Fatalf("networks = %d, want 4", len(networks))
+	}
+	var want any
+	if err := json.Unmarshal(managed.AddressAllocations, &want); err != nil {
+		t.Fatal(err)
+	}
+	if got := networks[0].(map[string]any)["address_allocations"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("address_allocations = %v, want %v", got, want)
+	}
+	assertOmitted(networks[1:])
+
+	api.features = []string{meshFeature, meshNativeKeysFeature}
+	if err := core.client.status(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.replay(); err != nil {
+		t.Fatal(err)
+	}
+	assertOmitted(last())
+}
+
 // The kernel's mesh features are kept apart from the others, verbatim,
 // deduplicated, sorted and bounded.
 func TestMeshKernelFeatures(t *testing.T) {

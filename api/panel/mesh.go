@@ -73,6 +73,9 @@ type MeshNetwork struct {
 	// only to a kernel that lists mesh_region_info, which would refuse the
 	// whole configuration for an unknown field.
 	RegionInfo json.RawMessage `json:"region_info,omitempty"`
+	// AddressAllocations contains expiring observations for display on a
+	// managed network. The Agent leaves interpretation to the kernel.
+	AddressAllocations json.RawMessage `json:"address_allocations,omitempty"`
 	// Layered is a network kept from the node's local configuration: the
 	// kernel's layered configuration, sent as it is under the tag of ID.
 	// It never comes from the panel, and the flat fields above are then

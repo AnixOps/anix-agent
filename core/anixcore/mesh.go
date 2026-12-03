@@ -51,7 +51,8 @@ const (
 	meshRegionRequestStateFeature = "mesh_region_request_state"
 	meshNativeKeysFeature         = "mesh_native_keys"
 	// meshRegionInfoFeature: a network's configuration takes region_info.
-	meshRegionInfoFeature = "mesh_region_info"
+	meshRegionInfoFeature         = "mesh_region_info"
+	meshAddressAllocationsFeature = "mesh_address_allocations"
 )
 
 // meshTagPrefix starts the kernel tag of a mesh network.
@@ -167,8 +168,9 @@ func (c *Core) putMesh() error {
 		dns: c.client.meshDNS.Load(), dnsResolver: c.client.meshResolverAddress.Load(),
 		hostGroups: c.client.meshHostGroups.Load(), externalBridge: c.client.meshExternalBridge.Load(),
 		nativeKeys: c.client.meshNativeKeys.Load(), paths: c.client.meshPaths.Load(),
-		regionRequest: c.client.meshRegionRequestState.Load(),
-		regionInfo:    c.client.meshRegionInfo.Load(),
+		regionRequest:      c.client.meshRegionRequestState.Load(),
+		regionInfo:         c.client.meshRegionInfo.Load(),
+		addressAllocations: c.client.meshAddressAllocations.Load(),
 	})
 	// region goes only to a kernel that lists meshRegionProbeFeature: any
 	// other kernel refuses the whole body for it.
@@ -270,6 +272,7 @@ func (c *Core) DoneMeshRegionRequest(ctx context.Context, id string) error {
 // meshSections are the optional parts of a network the kernel takes.
 type meshSections struct {
 	dns, dnsResolver, hostGroups, externalBridge, nativeKeys, paths, regionRequest, regionInfo bool
+	addressAllocations                                                                       bool
 }
 
 // meshBody is the PUT /v1/mesh body of networks: each flat network of the
@@ -298,6 +301,10 @@ func meshBody(networks []panel.MeshNetwork, take meshSections) map[string]any {
 			}
 			layered := make(map[string]any, len(config)+2)
 			for key, value := range config {
+				if key == "address_allocations" {
+					// Local legacy configuration is not allocation evidence from Control.
+					continue
+				}
 				layered[key] = value
 			}
 			layered["tag"], layered["type"] = meshTagPrefix+n.ID, "mesh"
@@ -365,6 +372,9 @@ func meshBody(networks []panel.MeshNetwork, take meshSections) map[string]any {
 				log.WithField("core", coreType).WithField("network", n.ID).WithField("kind", n.Kind).
 					Debug("dropping region_info: the kernel takes it only on a managed network")
 			}
+		}
+		if take.addressAllocations && n.Kind == panel.MeshKindManaged && present(n.AddressAllocations) {
+			config["address_allocations"] = n.AddressAllocations
 		}
 		out = append(out, config)
 	}

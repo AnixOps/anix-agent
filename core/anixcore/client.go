@@ -95,6 +95,7 @@ type client struct {
 	// takes external_bridge, meshPaths whether it applies routing.paths,
 	// meshRegionProbe whether it takes the top-level region.
 	mesh, meshDNS, meshResolverAddress, meshHostGroups, meshExternalBridge, meshPaths, meshRegionRequests, meshNativeKeys, meshRegionProbe, meshRegionRequestState, meshRegionInfo atomic.Bool
+	meshAddressAllocations atomic.Bool
 	// meshFeatures are the mesh capabilities of the last status answer,
 	// already bounded (meshKernelFeatures).
 	meshFeatures atomic.Pointer[[]string]
@@ -177,6 +178,7 @@ func (c *client) status(ctx context.Context) error {
 	c.meshRegionRequestState.Store(c.mesh.Load() && slices.Contains(status.Features, meshRegionRequestStateFeature))
 	c.meshNativeKeys.Store(c.mesh.Load() && slices.Contains(status.Features, meshNativeKeysFeature))
 	c.meshRegionInfo.Store(c.mesh.Load() && slices.Contains(status.Features, meshRegionInfoFeature))
+	c.meshAddressAllocations.Store(c.mesh.Load() && slices.Contains(status.Features, meshAddressAllocationsFeature))
 	features := meshKernelFeatures(status.Features)
 	c.meshFeatures.Store(&features)
 	return nil
