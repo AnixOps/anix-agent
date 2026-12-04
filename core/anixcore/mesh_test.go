@@ -798,6 +798,23 @@ func TestMeshRegionInfoOnlyOnManagedNetworks(t *testing.T) {
 	}
 }
 
+func TestMeshLayeredNetworkCannotSupplyLegacyForwarding(t *testing.T) {
+	kept := panel.MeshNetwork{ID: "legacy-local", Kind: panel.MeshKindLegacy, Layered: json.RawMessage(
+		`{"config_version":1,"legacy_forwarding":{"version":1,"pairs":[{}]}}`,
+	)}
+	body := meshBody([]panel.MeshNetwork{kept}, meshSections{})
+	networks := body["networks"].([]map[string]any)
+	if len(networks) != 1 || networks[0]["tag"] != "mesh-legacy-local" {
+		t.Fatalf("the kept network must still be submitted: %v", networks)
+	}
+	if _, ok := networks[0]["legacy_forwarding"]; ok {
+		t.Fatal("a kept legacy network cannot supply legacy forwarding")
+	}
+	if _, ok := body["legacy_forwarding"]; ok {
+		t.Fatal("a kept legacy network cannot supply mesh legacy forwarding")
+	}
+}
+
 func TestMeshAddressAllocationsRequireCapabilityAndManagedKind(t *testing.T) {
 	api, server := newFakeAPI(t)
 	api.features = []string{meshFeature, meshNativeKeysFeature}

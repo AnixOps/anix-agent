@@ -1,0 +1,60 @@
+{
+  "empty": { "version": 1, "pairs": [] },
+  "valid": [
+    {
+      "name": "ipv4",
+      "managed_virtual": ["10.150.0.0/16"],
+      "legacy_virtual": ["10.80.0.0/24"],
+      "section": {
+        "version": 1,
+        "pairs": [
+          {
+            "bridge_id": "bridge-9",
+            "managed": { "id": "region-4", "tag": "mesh-cn" },
+            "legacy": { "id": "legacy-7", "tag": "mesh-old" },
+            "to_managed": [
+              { "class": "legacy_subnet", "cidr": "172.20.40.0/24" },
+              { "class": "legacy_virtual", "cidr": "10.80.0.0/24" }
+            ],
+            "to_legacy": [
+              { "class": "host_group_supernet", "cidr": "10.127.0.0/16" },
+              { "class": "region", "cidr": "10.150.0.0/16" },
+              { "class": "region", "cidr": "10.151.0.0/16" }
+            ],
+            "digest": "7f4985ac4684f9819b159d91d724ffb9e9f284def80a312d7ae6c395c169c39a"
+          }
+        ]
+      }
+    },
+    {
+      "name": "dual-stack",
+      "managed_virtual": ["10.150.0.0/16", "fd00:150::/48"],
+      "legacy_virtual": ["10.80.0.0/24", "fd00:80::/48"],
+      "section": {
+        "version": 1,
+        "pairs": [
+          {
+            "bridge_id": "bridge-9",
+            "managed": { "id": "region-4", "tag": "mesh-cn" },
+            "legacy": { "id": "legacy-7", "tag": "mesh-old" },
+            "to_managed": [
+              { "class": "legacy_subnet", "cidr": "172.20.40.0/24" },
+              { "class": "legacy_subnet", "cidr": "fd00:8020::/48" },
+              { "class": "legacy_virtual", "cidr": "10.80.0.0/24" },
+              { "class": "legacy_virtual", "cidr": "fd00:80::/48" }
+            ],
+            "to_legacy": [
+              { "class": "host_group_supernet", "cidr": "10.127.0.0/16" },
+              { "class": "host_group_supernet", "cidr": "fd00:127::/48" },
+              { "class": "region", "cidr": "10.150.0.0/16" },
+              { "class": "region", "cidr": "10.151.0.0/16" },
+              { "class": "region", "cidr": "fd00:150::/48" },
+              { "class": "region", "cidr": "fd00:151::/48" }
+            ],
+            "digest": "922a2aba1a5146e18995d2d8ed6cbb5a4958d2da1e12227a9ea05f414497ac40"
+          }
+        ]
+      }
+    }
+  ]
+}

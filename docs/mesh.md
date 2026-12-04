@@ -56,6 +56,8 @@
 - `address_allocations` 是本地区网络的限时地址分配信息，与 `region_info` 同级。Agent 仅在面板明确下发 `kind: managed` 且内核列出 `mesh_address_allocations` 时原样透传。字段缺省或为 `null` 时省略。内核重启后的重发按重新读取的能力办理，Agent 不改写有效期。
 - 一个 Agent 进程里由第一个带内核的节点驱动组网（内核只运行一套网络）。
 
+预留的 `mesh.legacy_forwarding` v1 仅在已认证且协商了组网能力的 Control 会话中检查。校验摘要和配置后的两个 Control 网络项时，不使用本机保留项。错误只记日志，原有组网配置照常处理。当前版本没有转发能力声明，候选内容不交给内核，也不记为已应用授权。配置快照可保留原字段，Agent 从缓存启动时跳过它。跨仓库样例见 [`mesh-legacy-forwarding.json`](../contracts/agent/v1/mesh-legacy-forwarding.json)。
+
 ## 内核接口（需内核提供）
 
 内核在 `GET /v1/status` 的 `features` 里列出 `mesh` 时，Agent 才下发组网；否则每个网络上报

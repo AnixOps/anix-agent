@@ -132,9 +132,13 @@ func (n *nodeDataPlane) mode(capability string) agentapi.DataPlaneMode {
 	return n.client.DataPlane().Mode(capability)
 }
 
-// ApplyConfig implements agentapi.ConfigApplier: each controller runs its
-// entry of the snapshot, started or reloaded.
+// ApplyConfig implements agentapi.ConfigApplier for the authenticated
+// stream. Each controller starts or reloads its entry of the snapshot.
 func (n *nodeDataPlane) ApplyConfig(ctx context.Context, snapshot *agentv1pb.ConfigSnapshot) error {
+	return n.applyConfig(ctx, snapshot, true)
+}
+
+func (n *nodeDataPlane) applyConfig(ctx context.Context, snapshot *agentv1pb.ConfigSnapshot, fromControl bool) error {
 	if n.forward != nil {
 		// The forwarding member first: a malformed one refuses the
 		// document as a whole.
@@ -174,7 +178,7 @@ func (n *nodeDataPlane) ApplyConfig(ctx context.Context, snapshot *agentv1pb.Con
 		errs = append(errs, err)
 	}
 	if n.mesh != nil {
-		if err := n.mesh.apply(snapshot); err != nil {
+		if err := n.mesh.applySnapshot(snapshot, fromControl); err != nil {
 			errs = append(errs, fmt.Errorf("mesh: %w", err))
 		}
 	}
@@ -598,7 +602,7 @@ func (n *nodeDataPlane) start(ctx context.Context) error {
 		// reports its revision and cursor, and Control sends only what
 		// moved since.
 		n.setStartupUsers(persistedUsers.Users)
-		if err := n.ApplyConfig(ctx, persistedConfig); err != nil {
+		if err := n.applyConfig(ctx, persistedConfig, false); err != nil {
 			n.logger().WithError(err).WithField("config_revision", persistedConfig.GetConfigRevision()).
 				Warn("Could not start from the stored configuration and users; asking Control for the desired ones")
 			plane.DiscardPersistedConfig()
@@ -729,7 +733,7 @@ func (n *nodeDataPlane) finishStart(ctx context.Context, persistedConfig *agentv
 				Warn("Could not apply the configuration; the node stays connected and applies the next configuration Control sends")
 		}
 	case configMode == agentapi.DataPlanePending && persistedConfig != nil:
-		if err := n.ApplyConfig(ctx, persistedConfig); err != nil {
+		if err := n.applyConfig(ctx, persistedConfig, false); err != nil {
 			// Hello then reports no revision: Control sends the desired
 			// configuration once the stream is up.
 			n.logger().WithError(err).WithField("config_revision", persistedConfig.GetConfigRevision()).

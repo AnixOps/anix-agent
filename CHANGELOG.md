@@ -6,6 +6,8 @@
 
 - Mesh: pass expiring `address_allocations` from Control to a kernel that
   advertises `mesh_address_allocations`, for explicitly managed networks.
+- Mesh: validate the staged legacy forwarding contract from Control. It is
+  unavailable for kernel application in this release.
 
 ## 5.0.14 - 2026-11-29
 

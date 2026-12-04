@@ -301,8 +301,8 @@ func meshBody(networks []panel.MeshNetwork, take meshSections) map[string]any {
 			}
 			layered := make(map[string]any, len(config)+2)
 			for key, value := range config {
-				if key == "address_allocations" {
-					// Local legacy configuration is not allocation evidence from Control.
+				if key == "address_allocations" || key == "legacy_forwarding" {
+					// These optional fields belong to Control's configuration.
 					continue
 				}
 				layered[key] = value
