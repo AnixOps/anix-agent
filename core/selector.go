@@ -331,6 +331,20 @@ func (s *Selector) SetMeshRegion(region json.RawMessage) {
 	}
 }
 
+func (s *Selector) MeshForwardingSupported() bool {
+	selected, _ := first[MeshApplier](s)
+	applier, ok := selected.(MeshForwardingAdvertiser)
+	return ok && applier.MeshForwardingSupported()
+}
+
+func (s *Selector) ApplyMeshForwarding(ctx context.Context, networks []panel.MeshNetwork, region json.RawMessage, mode MeshForwardingMode) (bool, error) {
+	selected, _ := first[MeshApplier](s)
+	if applier, ok := selected.(MeshForwardingApplier); ok {
+		return applier.ApplyMeshForwarding(ctx, networks, region, mode)
+	}
+	return false, nil
+}
+
 func (s *Selector) ApplyMesh(networks []panel.MeshNetwork) error {
 	if a, ok := first[MeshApplier](s); ok {
 		return a.ApplyMesh(networks)

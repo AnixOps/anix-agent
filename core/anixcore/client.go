@@ -114,6 +114,18 @@ func newClient(address, token string) *client {
 }
 
 func (c *client) do(ctx context.Context, method, path string, body, out any) error {
+	return c.request(ctx, c.http, method, path, body, out, 0)
+}
+
+// sendMeshForwarding requires the synchronous status from the selected
+// kernel's own PUT endpoint and never follows an HTTP redirect.
+func (c *client) sendMeshForwarding(ctx context.Context, request meshForwardingRequest) error {
+	selected := *c.http
+	selected.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return c.request(ctx, &selected, request.method, request.path, request.body, nil, http.StatusOK)
+}
+
+func (c *client) request(ctx context.Context, transport *http.Client, method, path string, body, out any, expectedStatus int) error {
 	var reader io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
@@ -130,7 +142,7 @@ func (c *client) do(ctx context.Context, method, path string, body, out any) err
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
-	response, err := c.http.Do(request)
+	response, err := transport.Do(request)
 	if err != nil {
 		return err
 	}
@@ -139,7 +151,7 @@ func (c *client) do(ctx context.Context, method, path string, body, out any) err
 	if err != nil {
 		return err
 	}
-	if response.StatusCode/100 != 2 {
+	if response.StatusCode/100 != 2 || (expectedStatus != 0 && response.StatusCode != expectedStatus) {
 		var failure struct {
 			Error string `json:"error"`
 		}

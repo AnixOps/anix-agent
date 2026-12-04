@@ -6,6 +6,10 @@
 
 - Mesh: pass expiring `address_allocations` from Control to a kernel that
   advertises `mesh_address_allocations`, for explicitly managed networks.
+- Mesh: enable legacy forwarding through the local `MeshLegacyForwarding`
+  setting on Linux with a supported kernel started by Agent. Agent advertises
+  the capability per authenticated Control stream and applies it only after
+  negotiation. The setting defaults to off.
 
 ## 5.0.14 - 2026-11-29
 

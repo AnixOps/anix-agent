@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AnixOps/anix-agent/v5/internal/legacyforwarding"
 	agentcontrol "github.com/AnixOps/anix-control/sdk/agentcontrol"
 	agentv1pb "github.com/AnixOps/anix-control/sdk/api/agent/v1"
 	log "github.com/sirupsen/logrus"
@@ -736,7 +737,8 @@ func (c *Client) runSession() (bool, error) {
 	c.setConnected(helloAck.SessionId, stream, helloCapabilities, helloAck.ServerCapabilities)
 	if c.dataPlane != nil {
 		c.dataPlane.sessionStarted(helloAck.SessionId, negotiatedCapabilities(helloCapabilities, helloAck.ServerCapabilities),
-			agentcontrol.TransientReportAcks(helloCapabilities, helloAck.ServerCapabilities))
+			agentcontrol.TransientReportAcks(helloCapabilities, helloAck.ServerCapabilities),
+			agentcontrol.Negotiated(helloCapabilities, helloAck.ServerCapabilities, legacyforwarding.Feature))
 		defer c.dataPlane.sessionEnded(helloAck.SessionId)
 	}
 	connectedAt = time.Now()
@@ -1301,11 +1303,15 @@ func (c *Client) send(stream agentv1pb.AgentControlService_ControlStreamClient, 
 	return stream.Send(message)
 }
 
-// sessionCapabilities is what a session's Hello lists: the configured
-// capabilities, with the forward node's current attribute.
+// sessionCapabilities refreshes capabilities derived from the node and
+// its selected kernel for every authenticated Hello.
 func (c *Client) sessionCapabilities() []*agentv1pb.Capability {
 	capabilities := make([]*agentv1pb.Capability, 0, len(c.config.Capabilities))
 	for _, capability := range cloneCapabilities(c.config.Capabilities) {
+		// The forwarding capability is derived from the live selected kernel.
+		if capability.Name == legacyforwarding.Feature {
+			continue
+		}
 		if capability.Name == agentcontrol.CapabilityForward && c.dataPlane != nil && c.dataPlane.config.Forward != nil {
 			// The node's capabilities as they are now: a link certificate
 			// that arrived since adds the encrypted link securities.
@@ -1325,6 +1331,16 @@ func (c *Client) sessionCapabilities() []*agentv1pb.Capability {
 			}
 		}
 		capabilities = append(capabilities, capability)
+	}
+	if c.dataPlane != nil && c.dataPlane.config.Mesh != nil && c.dataPlane.config.Config != nil &&
+		c.dataPlane.config.MeshForwardingSupported != nil &&
+		agentcontrol.HasCapabilityVersion(capabilities, agentcontrol.CapabilityConfig, agentcontrol.CapabilityVersionV1) &&
+		agentcontrol.HasCapabilityVersion(capabilities, CapabilityMesh, agentcontrol.CapabilityVersionV1) &&
+		agentcontrol.HasCapabilityVersion(capabilities, agentcontrol.CapabilityPackageReports, agentcontrol.CapabilityVersionV1) &&
+		c.dataPlane.config.MeshForwardingSupported() {
+		capabilities = append(capabilities, &agentv1pb.Capability{
+			Name: legacyforwarding.Feature, Version: agentcontrol.CapabilityVersionV1,
+		})
 	}
 	return capabilities
 }

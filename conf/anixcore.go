@@ -18,6 +18,9 @@ type AnixcoreConfig struct {
 	ApiToken   string `json:"ApiToken"`
 	// AllowPrivateTargets lets clients reach loopback and private addresses.
 	AllowPrivateTargets bool `json:"AllowPrivateTargets"`
+	// MeshLegacyForwarding enables legacy mesh forwarding on a compatible
+	// Linux kernel started by Agent. The default is off.
+	MeshLegacyForwarding bool `json:"MeshLegacyForwarding"`
 	// StartTimeoutSeconds bounds the wait for a started anixcore's API.
 	StartTimeoutSeconds int64 `json:"StartTimeoutSeconds"`
 	// RestartDelaySeconds is the pause before restarting an anixcore that

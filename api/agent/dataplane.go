@@ -144,6 +144,9 @@ type DataPlaneConfig struct {
 	// mesh (with package-reports.v1, which carries its status). It needs
 	// Config: the networks ride in config.v1.
 	Mesh MeshHandler
+	// MeshForwardingSupported checks the selected managed kernel before
+	// each Hello. It requires a mesh handler and configuration applier.
+	MeshForwardingSupported func() bool
 	// Diagnostics advertises diag.v1: the Agent's agent.diagnostic handler
 	// runs the forward checks of Control's route diagnosis (PROTOCOL.md,
 	// "Diagnostic operation"). It adds no payload; set it only with that
@@ -212,17 +215,22 @@ type DataPlane struct {
 	// the end of the session that negotiated it, or the Agent's start when
 	// the state says the session before the restart did. A capability of
 	// the current session is not in it.
-	streamUntil map[string]time.Time
-	active      bool
+	streamUntil        map[string]time.Time
+	active             bool
+	controlEpoch       uint64
+	meshForwarding     bool
+	meshConfigRevision uint64
+	meshConfigHash     string
 
 	// Configuration (config.v1).
-	persistedConfig *agentv1pb.ConfigSnapshot
-	appliedConfig   *agentv1pb.ConfigSnapshot
-	pendingConfig   *agentv1pb.ConfigSnapshot
-	configArrived   chan struct{}
-	pendingStatus   *agentv1pb.ConfigStatus
-	statusMu        sync.Mutex
-	lastConfigError string
+	persistedConfig   *agentv1pb.ConfigSnapshot
+	appliedConfig     *agentv1pb.ConfigSnapshot
+	pendingConfig     ConfigDelivery
+	cancelConfigProof context.CancelFunc
+	configArrived     chan struct{}
+	pendingStatus     *agentv1pb.ConfigStatus
+	statusMu          sync.Mutex
+	lastConfigError   string
 
 	// Users (users.v1).
 	users usersState
@@ -435,9 +443,14 @@ func (d *DataPlane) helloConfigRevision() uint64 {
 
 // sessionStarted records a session after its HelloAck. transientAcks
 // tells whether Control echoed the transient_ack attribute of reports.v1.
-func (d *DataPlane) sessionStarted(sessionID string, negotiated []string, transientAcks bool) {
+func (d *DataPlane) sessionStarted(sessionID string, negotiated []string, transientAcks, meshForwarding bool) {
 	d.mu.Lock()
+	d.cancelConfigAuthorityLocked()
+	d.controlEpoch++
 	d.session = DataPlaneSession{ID: sessionID, Negotiated: append([]string(nil), negotiated...), TransientAcks: transientAcks}
+	d.meshForwarding = meshForwarding && meshNegotiated(d.session)
+	d.meshConfigRevision = d.appliedConfig.GetConfigRevision()
+	d.meshConfigHash = d.appliedConfig.GetConfigHash()
 	for _, capability := range negotiated {
 		delete(d.streamUntil, capability)
 	}
@@ -473,6 +486,7 @@ func (d *DataPlane) sessionEnded(sessionID string) {
 	}
 	d.dropUserPagesLocked(sessionID)
 	d.dropAlivePagesLocked(sessionID)
+	d.cancelConfigAuthorityLocked()
 	d.session = DataPlaneSession{}
 	d.sessionReady = make(chan struct{})
 }
@@ -560,20 +574,27 @@ func (d *DataPlane) DiscardPersistedConfig() {
 // TakeConfig waits for a configuration snapshot from Control and takes it,
 // for the node's startup. The node answers it with ConfigResult.
 func (d *DataPlane) TakeConfig(ctx context.Context) (*agentv1pb.ConfigSnapshot, error) {
+	delivery, err := d.TakeConfigDelivery(ctx)
+	return delivery.Snapshot(), err
+}
+
+// TakeConfigDelivery is TakeConfig with live-session provenance available to
+// the apply path.
+func (d *DataPlane) TakeConfigDelivery(ctx context.Context) (ConfigDelivery, error) {
 	for {
 		d.mu.Lock()
-		snapshot, arrived := d.pendingConfig, d.configArrived
-		if snapshot != nil {
-			d.pendingConfig = nil
+		delivery, arrived := d.pendingConfig, d.configArrived
+		if delivery.snapshot != nil {
+			d.pendingConfig = ConfigDelivery{}
 			d.mu.Unlock()
-			return snapshot, nil
+			return delivery, nil
 		}
 		d.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ConfigDelivery{}, ctx.Err()
 		case <-d.ctx.Done():
-			return nil, d.ctx.Err()
+			return ConfigDelivery{}, d.ctx.Err()
 		case <-arrived:
 		}
 	}
@@ -622,11 +643,39 @@ func (d *DataPlane) receiveConfig(sessionID string, snapshot *agentv1pb.ConfigSn
 		return
 	}
 	d.mu.Lock()
-	d.pendingConfig = proto.Clone(snapshot).(*agentv1pb.ConfigSnapshot)
+	if sessionID == "" || d.session.ID != sessionID {
+		d.mu.Unlock()
+		return
+	}
+	revision, hash := snapshot.GetConfigRevision(), snapshot.GetConfigHash()
+	if d.meshForwarding && (revision < d.meshConfigRevision ||
+		(revision == d.meshConfigRevision && hash != d.meshConfigHash)) {
+		d.mu.Unlock()
+		return
+	}
+	delivery := ConfigDelivery{snapshot: proto.Clone(snapshot).(*agentv1pb.ConfigSnapshot)}
+	if d.config.Mesh != nil {
+		d.meshConfigRevision, d.meshConfigHash = revision, hash
+		d.cancelConfigAuthorityLocked()
+		var live context.Context
+		live, d.cancelConfigProof = context.WithCancel(d.ctx)
+		delivery.proof = &configDeliveryProof{
+			live: live, snapshot: delivery.snapshot, revision: revision, hash: hash,
+			epoch: d.controlEpoch, forwarding: d.meshForwarding,
+		}
+	}
+	d.pendingConfig = delivery
 	close(d.configArrived)
 	d.configArrived = make(chan struct{})
 	d.mu.Unlock()
 	d.signal()
+}
+
+func (d *DataPlane) cancelConfigAuthorityLocked() {
+	if d.cancelConfigProof != nil {
+		d.cancelConfigProof()
+		d.cancelConfigProof = nil
+	}
 }
 
 // verifySnapshot returns why a snapshot cannot be applied and its
@@ -680,20 +729,30 @@ func (d *DataPlane) run() {
 func (d *DataPlane) applyPendingConfig() {
 	for {
 		d.mu.Lock()
-		snapshot, applied := d.pendingConfig, d.appliedConfig
+		delivery, applied := d.pendingConfig, d.appliedConfig
+		snapshot := delivery.Snapshot()
 		if !d.active || snapshot == nil {
 			d.mu.Unlock()
 			return
 		}
-		d.pendingConfig = nil
+		d.pendingConfig = ConfigDelivery{}
 		d.mu.Unlock()
+		ctx := delivery.ApplyContext(d.ctx)
 		if applied != nil && applied.GetConfigRevision() == snapshot.GetConfigRevision() && applied.GetConfigHash() == snapshot.GetConfigHash() {
 			// The node runs it already (a forced sync, or a Hello that
 			// raced the restore): answer without restarting anything.
+			if _, liveSnapshot, _, _ := LiveConfigDelivery(ctx); liveSnapshot != nil {
+				if applier, ok := d.config.Config.(SameConfigApplier); ok {
+					if err := applier.ApplySameConfig(ctx, snapshot); err != nil {
+						d.finishConfig(snapshot, err)
+						continue
+					}
+				}
+			}
 			d.queueStatus(&agentv1pb.ConfigStatus{ConfigRevision: snapshot.GetConfigRevision(), ConfigHash: snapshot.GetConfigHash(), Applied: true})
 			continue
 		}
-		err := d.config.Config.ApplyConfig(d.ctx, snapshot)
+		err := d.config.Config.ApplyConfig(ctx, snapshot)
 		if d.ctx.Err() != nil {
 			return
 		}

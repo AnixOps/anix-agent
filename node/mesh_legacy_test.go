@@ -1003,7 +1003,7 @@ func TestMeshLegacyPortConflictEndsWhenTheDeliveryChangesThePort(t *testing.T) {
 	}
 	// The same delivery again does not change the note.
 	before := c.portWarned
-	if err := c.run(c.member); err != nil || c.portWarned != before {
+	if err := c.run(c.member, nil); err != nil || c.portWarned != before {
 		t.Fatalf("run: %v, note %q", err, c.portWarned)
 	}
 	// A later delivery with another port starts the network by itself.

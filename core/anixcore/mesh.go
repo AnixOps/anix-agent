@@ -57,6 +57,7 @@ const (
 
 // meshTagPrefix starts the kernel tag of a mesh network.
 const meshTagPrefix = "mesh-"
+const meshConfigPath = "/v1/mesh"
 
 var _ vCore.MeshApplier = (*Core)(nil)
 
@@ -149,6 +150,9 @@ func (c *Core) ApplyMesh(networks []panel.MeshNetwork) error {
 	if c.client == nil {
 		return errors.New("anixcore: the core is not started")
 	}
+	if c.meshForwarding.mayBeActive {
+		return errors.New("anixcore mesh: forwarding requires a compound apply")
+	}
 	if !c.client.mesh.Load() {
 		c.mesh = nil
 		if len(networks) == 0 {
@@ -164,28 +168,53 @@ func (c *Core) ApplyMesh(networks []panel.MeshNetwork) error {
 func (c *Core) putMesh() error {
 	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 	defer cancel()
-	body := meshBody(c.mesh, meshSections{
-		dns: c.client.meshDNS.Load(), dnsResolver: c.client.meshResolverAddress.Load(),
-		hostGroups: c.client.meshHostGroups.Load(), externalBridge: c.client.meshExternalBridge.Load(),
-		nativeKeys: c.client.meshNativeKeys.Load(), paths: c.client.meshPaths.Load(),
-		regionRequest:      c.client.meshRegionRequestState.Load(),
-		regionInfo:         c.client.meshRegionInfo.Load(),
-		addressAllocations: c.client.meshAddressAllocations.Load(),
-	})
-	// region goes only to a kernel that lists meshRegionProbeFeature: any
-	// other kernel refuses the whole body for it.
-	if c.client.meshRegionProbe.Load() && present(c.meshRegion) {
-		body["region"] = c.meshRegion
-	}
-	if err := c.client.do(ctx, http.MethodPut, "/v1/mesh", body, nil); err != nil {
+	inputs := c.meshPutInputs(c.mesh, c.meshRegion)
+	if err := c.client.do(ctx, http.MethodPut, meshConfigPath, inputs.body(), nil); err != nil {
+		c.meshApplied = nil
 		return fmt.Errorf("anixcore mesh: %w", err)
 	}
+	c.meshApplied = &inputs
 	return nil
+}
+
+type meshPutInputs struct {
+	networks   []panel.MeshNetwork
+	region     json.RawMessage
+	take       meshSections
+	takeRegion bool
+}
+
+// meshPutInputs captures the ordinary sections while c.mu selects the client.
+func (c *Core) meshPutInputs(networks []panel.MeshNetwork, region json.RawMessage) meshPutInputs {
+	return meshPutInputs{networks: slices.Clone(networks), region: slices.Clone(region),
+		take: meshSections{
+			dns: c.client.meshDNS.Load(), dnsResolver: c.client.meshResolverAddress.Load(),
+			hostGroups: c.client.meshHostGroups.Load(), externalBridge: c.client.meshExternalBridge.Load(),
+			nativeKeys: c.client.meshNativeKeys.Load(), paths: c.client.meshPaths.Load(),
+			regionRequest:      c.client.meshRegionRequestState.Load(),
+			regionInfo:         c.client.meshRegionInfo.Load(),
+			addressAllocations: c.client.meshAddressAllocations.Load(),
+		},
+		takeRegion: c.client.meshRegionProbe.Load(),
+	}
+}
+
+func (inputs meshPutInputs) body() map[string]any {
+	return meshPutBody(inputs.networks, inputs.take, inputs.region, inputs.takeRegion)
+}
+
+func meshPutBody(networks []panel.MeshNetwork, take meshSections, region json.RawMessage, takeRegion bool) map[string]any {
+	body := meshBody(networks, take)
+	// An older kernel refuses the whole body with an unsupported region.
+	if takeRegion && present(region) {
+		body["region"] = region
+	}
+	return body
 }
 
 // replayMesh gives a fresh anixcore the networks; c.mu is held.
 func (c *Core) replayMesh() error {
-	if c.mesh == nil || !c.client.mesh.Load() {
+	if c.mesh == nil || !c.client.mesh.Load() || c.meshForwarding.mayBeActive {
 		return nil
 	}
 	return c.putMesh()
@@ -301,8 +330,8 @@ func meshBody(networks []panel.MeshNetwork, take meshSections) map[string]any {
 			}
 			layered := make(map[string]any, len(config)+2)
 			for key, value := range config {
-				if key == "address_allocations" {
-					// Local legacy configuration is not allocation evidence from Control.
+				if key == "address_allocations" || key == "legacy_forwarding" {
+					// These optional fields belong to Control's configuration.
 					continue
 				}
 				layered[key] = value
