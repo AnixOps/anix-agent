@@ -1,6 +1,7 @@
 package anixcore
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -439,7 +440,10 @@ func TestAssembleLegacyForwardingKeepsManagedGatewayRows(t *testing.T) {
 	for _, vector := range fixture.Vectors {
 		t.Run(vector.Name, func(t *testing.T) {
 			_, networks := forwardingRequestFixture(t)
-			networks[0].NativeKeys = vector.Request.Networks[0].Network.NativeKeys
+			// Match the native key bytes recovered from the accepted snapshot.
+			var keys bytes.Buffer
+			require.NoError(t, json.Compact(&keys, vector.Request.Networks[0].Network.NativeKeys))
+			networks[0].NativeKeys = keys.Bytes()
 			accepted := forwardingSnapshot(t, current.control, 9, networks, vector.Request.Section, false)
 			request, err := assembleMeshForwardingRequest(current, forwardingCapabilities(current), accepted,
 				meshForwardingRevision{}, 11, networks, meshSections{nativeKeys: true}, nil, false)
