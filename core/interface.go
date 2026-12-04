@@ -95,6 +95,7 @@ const (
 // A handled error cannot fall back to an ordinary PUT, which would lose
 // control of a possibly installed forwarding plan.
 type MeshForwardingApplier interface {
+	MeshForwardingSupported() bool
 	ApplyMeshForwarding(ctx context.Context, networks []panel.MeshNetwork, region json.RawMessage, mode MeshForwardingMode) (handled bool, err error)
 }
 

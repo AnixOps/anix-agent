@@ -37,3 +37,16 @@ func TestRetiredCoreRunsInstalledAnxNode(t *testing.T) {
 		}
 	}
 }
+
+func TestAnixcoreMeshLegacyForwardingOptIn(t *testing.T) {
+	var core CoreConfig
+	if err := json.Unmarshal([]byte(`{"Type":"anixcore"}`), &core); err != nil {
+		t.Fatal(err)
+	}
+	assert.False(t, core.AnixcoreConfig.MeshLegacyForwarding)
+
+	if err := json.Unmarshal([]byte(`{"Type":"anixcore","MeshLegacyForwarding":true}`), &core); err != nil {
+		t.Fatal(err)
+	}
+	assert.True(t, core.AnixcoreConfig.MeshLegacyForwarding)
+}

@@ -56,7 +56,7 @@
 - `address_allocations` 是本地区网络的限时地址分配信息，与 `region_info` 同级。Agent 仅在面板明确下发 `kind: managed` 且内核列出 `mesh_address_allocations` 时原样透传。字段缺省或为 `null` 时省略。内核重启后的重发按重新读取的能力办理，Agent 不改写有效期。
 - 一个 Agent 进程里由第一个带内核的节点驱动组网（内核只运行一套网络）。
 
-预留的 `mesh.legacy_forwarding` v1 候选须来自当前已认证的 Control 配置。Agent 只在该会话与所选的自主管理内核均明确支持 `mesh_legacy_forwarding_v1` 时，才合并转发与当前组网配置，两个网项都必须来自 Control 并与最终提交的数据一致。hold 撤回已有转发并沿用内核确认过的组网配置。Control 短时离线时继续保留内核已应用的有效转发。只有内核返回明确表示整份配置未应用的 HTTP 400 后才可恢复性重试。其他未经确认的结果阻止当前内核代次继续提交。Agent 当前不声明此能力。配置快照可保留原字段，从缓存启动时不恢复转发。受管目的网关可通过 `managed_gateways` 绑定到桥接节点所在受管网络的登记公钥。跨仓库样例见 [配对契约](../contracts/agent/v1/mesh-legacy-forwarding.json)和[受管网关契约](../contracts/agent/v1/r30-managed-gateways-v1.json)。
+`mesh.legacy_forwarding` v1 候选须来自当前已认证的 Control 配置。Agent 只在该会话与所选的自主管理内核均明确支持 `mesh_legacy_forwarding_v1` 时，才合并转发与当前组网配置，两个网项都必须来自 Control 并与最终提交的数据一致。hold 撤回已有转发并沿用内核确认过的组网配置。Control 短时离线时继续保留内核已应用的有效转发。只有内核返回明确表示整份配置未应用的 HTTP 400 后才可恢复性重试。其他未经确认的结果阻止当前内核代次继续提交。Linux 管理员可在本机 Agent 配置的 `Cores` 中，为 `Type: anixcore` 项设置 `"MeshLegacyForwarding": true`。默认关闭。只有 Agent 启动的内核同时支持启动配置和管理接口时，Agent 才在建立或重连 Control 会话时声明此能力。配置快照可保留原字段，从缓存启动时不恢复转发。受管目的网关可通过 `managed_gateways` 绑定到桥接节点所在受管网络的登记公钥。跨仓库样例见 [配对契约](../contracts/agent/v1/mesh-legacy-forwarding.json)和[受管网关契约](../contracts/agent/v1/r30-managed-gateways-v1.json)。
 
 ## 内核接口（需内核提供）
 

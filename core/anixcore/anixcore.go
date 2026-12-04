@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,26 @@ var configOnStdin = func(binary string) bool {
 		binary = path
 	}
 	return anxmtls.Supports(binary, []byte("features: config-stdin"))
+}
+
+// meshLegacyForwardingConfigSupported checks for the exact startup feature.
+func meshLegacyForwardingConfigSupported(binary string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	version, err := exec.CommandContext(ctx, binary, "version").Output()
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(version), "\n") {
+		if features, found := strings.CutPrefix(line, "features:"); found {
+			for _, feature := range strings.Fields(features) {
+				if feature == "mesh-legacy-forwarding-config" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // revokesLicenses reports whether the anx-node at binary knows the
@@ -135,9 +156,10 @@ type Core struct {
 	meshRegion json.RawMessage
 	// A supervised launch supplies a new local identity even if its mesh
 	// instance ID is persisted by the kernel.
-	meshKernelEpoch uint64
-	meshApplied     *meshPutInputs
-	meshForwarding  meshForwardingState
+	meshKernelEpoch      uint64
+	meshLegacyForwarding bool
+	meshApplied          *meshPutInputs
+	meshForwarding       meshForwardingState
 
 	process *exec.Cmd
 	stop    chan struct{}
@@ -221,6 +243,13 @@ func (c *Core) launch() error {
 		"management":            map[string]any{"listen": address, "token": token},
 		"allow_private_targets": c.config.AllowPrivateTargets,
 	}
+	legacyForwarding := c.config.MeshLegacyForwarding && runtime.GOOS == "linux" &&
+		meshLegacyForwardingConfigSupported(c.config.BinaryPath)
+	if legacyForwarding {
+		config["mesh_legacy_forwarding"] = true
+	} else if c.config.MeshLegacyForwarding {
+		log.WithField("core", coreType).Warn("Kernel does not advertise legacy forwarding startup support")
+	}
 	lineAddress := ""
 	var lineCreds credentials.TransportCredentials
 	if c.config.AnxLine {
@@ -292,6 +321,7 @@ func (c *Core) launch() error {
 	c.mu.Lock()
 	c.client = newClient(address, token)
 	c.meshKernelEpoch++
+	c.meshLegacyForwarding = legacyForwarding
 	c.meshApplied = nil
 	c.meshForwarding = meshForwardingState{}
 	c.process = process

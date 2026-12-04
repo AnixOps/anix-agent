@@ -205,6 +205,14 @@ func TestLiveForwardingApplyAndHoldPreserveOrdinaryBody(t *testing.T) {
 	// Model a managed client generation against the synthetic endpoint.
 	kernel.meshKernelEpoch = 2
 	kernel.exited = make(chan struct{})
+	require.False(t, kernel.MeshForwardingSupported())
+	handled, err = apply(vCore.MeshForwardingReplace, live)
+	require.False(t, handled, "a supporting kernel still requires the launch opt-in")
+	require.NoError(t, err)
+	require.Empty(t, api.mesh)
+
+	kernel.meshLegacyForwarding = true
+	require.True(t, kernel.MeshForwardingSupported())
 	withoutOptIn := live
 	withoutOptIn.negotiated = false
 	handled, err = apply(vCore.MeshForwardingReplace, withoutOptIn)
@@ -288,6 +296,7 @@ func TestLiveForwardingUnexpectedAckFencesLaterPut(t *testing.T) {
 	kernel := externalCore(t, server)
 	kernel.meshKernelEpoch = 1
 	kernel.exited = make(chan struct{})
+	kernel.meshLegacyForwarding = true
 
 	ctx := context.Background()
 	section, networks := forwardingRequestFixture(t)
@@ -329,6 +338,7 @@ func TestLiveForwardingRejectedOrdinaryReplacementWithdrawsOverAcknowledgedBody(
 	kernel := externalCore(t, server)
 	kernel.meshKernelEpoch = 1
 	kernel.exited = make(chan struct{})
+	kernel.meshLegacyForwarding = true
 	ctx := context.Background()
 	section, networks := forwardingRequestFixture(t)
 	apply := func(revision uint64, submitted []panel.MeshNetwork, section json.RawMessage) (bool, error) {
@@ -382,6 +392,7 @@ func TestLiveForwardingFailedRecoveryFencesKernelGeneration(t *testing.T) {
 			kernel := externalCore(t, server)
 			kernel.meshKernelEpoch = 1
 			kernel.exited = make(chan struct{})
+			kernel.meshLegacyForwarding = true
 			ctx := context.Background()
 			section, networks := forwardingRequestFixture(t)
 			apply := func(revision uint64, section json.RawMessage) (bool, error) {

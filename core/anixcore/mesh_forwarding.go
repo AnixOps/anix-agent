@@ -264,8 +264,16 @@ func (c *Core) applyMeshForwardingLocked(ctx context.Context, networks []panel.M
 	return true, nil
 }
 
+// MeshForwardingSupported reports eligibility of the currently selected
+// supervised kernel for the next Control Hello.
+func (c *Core) MeshForwardingSupported() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.forwardingFeaturesLocked()) != 0
+}
+
 func (c *Core) forwardingFeaturesLocked() []string {
-	if runtime.GOOS != "linux" || c.meshKernelEpoch == 0 || c.client == nil || c.exited == nil {
+	if !c.meshLegacyForwarding || runtime.GOOS != "linux" || c.meshKernelEpoch == 0 || c.client == nil || c.exited == nil {
 		return nil
 	}
 	select {

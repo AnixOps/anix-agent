@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AnixOps/anix-agent/v5/internal/legacyforwarding"
+	agentcontrol "github.com/AnixOps/anix-control/sdk/agentcontrol"
 	agentv1pb "github.com/AnixOps/anix-control/sdk/api/agent/v1"
 	"github.com/stretchr/testify/require"
 )
@@ -102,4 +104,28 @@ func TestSameConfigPassesCurrentCapabilityLossWithoutReloadingOrdinaryConfig(t *
 	require.Equal(t, 1, recorder.same)
 	require.Zero(t, recorder.full)
 	require.False(t, recorder.negotiated)
+}
+
+func TestHelloForwardingFollowsCurrentKernelEligibility(t *testing.T) {
+	eligible := false
+	client := &Client{
+		config: Config{Capabilities: []*agentv1pb.Capability{
+			{Name: CapabilityMesh, Version: agentcontrol.CapabilityVersionV1},
+			{Name: agentcontrol.CapabilityConfig, Version: agentcontrol.CapabilityVersionV1},
+			{Name: agentcontrol.CapabilityPackageReports, Version: agentcontrol.CapabilityVersionV1},
+			{Name: legacyforwarding.Feature, Version: agentcontrol.CapabilityVersionV1},
+		}},
+		dataPlane: &DataPlane{config: DataPlaneConfig{
+			Mesh: configDeliveryMesh{}, Config: &sameConfigDeliveryRecorder{},
+			MeshForwardingSupported: func() bool { return eligible },
+		}},
+	}
+	offered := func() bool {
+		return agentcontrol.HasCapabilityVersion(client.sessionCapabilities(), legacyforwarding.Feature, agentcontrol.CapabilityVersionV1)
+	}
+	require.False(t, offered(), "the static capability list cannot enable forwarding")
+	eligible = true
+	require.True(t, offered(), "the next Hello sees an eligible kernel")
+	eligible = false
+	require.False(t, offered(), "a reconnect drops the previous offer when kernel eligibility is lost")
 }

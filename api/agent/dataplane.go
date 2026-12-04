@@ -144,6 +144,9 @@ type DataPlaneConfig struct {
 	// mesh (with package-reports.v1, which carries its status). It needs
 	// Config: the networks ride in config.v1.
 	Mesh MeshHandler
+	// MeshForwardingSupported checks the selected managed kernel before
+	// each Hello. It requires a mesh handler and configuration applier.
+	MeshForwardingSupported func() bool
 	// Diagnostics advertises diag.v1: the Agent's agent.diagnostic handler
 	// runs the forward checks of Control's route diagnosis (PROTOCOL.md,
 	// "Diagnostic operation"). It adds no payload; set it only with that

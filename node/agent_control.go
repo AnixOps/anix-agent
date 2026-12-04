@@ -223,6 +223,9 @@ func agentControlDataPlane(apiConfig *conf.ApiConfig, nodeID int, target string,
 		// The stream carries the mesh status; the networks ride in
 		// config.v1.
 		config.Mesh = dataPlane.mesh
+		if forwarding, ok := dataPlane.mesh.core.(vCore.MeshForwardingApplier); ok {
+			config.MeshForwardingSupported = forwarding.MeshForwardingSupported
+		}
 	}
 	if supervisor := dataPlane.supervisor(); supervisor != nil {
 		// The plugin supervisor's maintenance outbox (maintenance.v1) and
