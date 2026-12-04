@@ -1,0 +1,59 @@
+name: Real managed Mesh startup rehearsal
+
+on:
+  pull_request:
+    branches: ["codex/agent-preserve-mesh-opt-outs"]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-managed-mesh-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  real-kernel:
+    name: Agent supervisor with pinned 0.4 kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CORE_SHA: 6deac741369f31564da0ec3936dc972f390b21a8
+      GOEXPERIMENT: jsonv2
+      GOWORK: "off"
+    steps:
+      - name: Check out the exact Agent test head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Check out the exact candidate kernel
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: AnixOps/AnixOps-core
+          ref: ${{ env.CORE_SHA }}
+          path: kernel-source
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: "1.26.11"
+          cache: false
+      - name: Build only the real kernel from the pinned source
+        working-directory: kernel-source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CORE_SHA"
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked -p anixcore --bin anixcore
+      - name: Verify startup and restart on both config transports
+        run: |
+          set -euo pipefail
+          # The real kernel defaults to this location. Reserve a fresh directory
+          # only on the disposable hosted VM. Neither Go nor Core runs as root.
+          test ! -e /var/lib/anixcore
+          sudo install -d -m 0700 -o "$(id -un)" -g "$(id -gn)" /var/lib/anixcore
+          export ANIXOPS_REAL_MESH_KERNEL="$PWD/kernel-source/target/debug/anixcore"
+          test -x "$ANIXOPS_REAL_MESH_KERNEL"
+          echo "Agent test source: $(git rev-parse HEAD); Core source: $CORE_SHA"
+          go test -v -tags=meshkernelintegration -count=1 -run '^TestRealMeshKernelRestart$' ./core/anixcore
