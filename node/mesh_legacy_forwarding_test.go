@@ -8,12 +8,17 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	agentapi "github.com/AnixOps/anix-agent/v5/api/agent"
+	"github.com/AnixOps/anix-agent/v5/api/agent/agenttest"
 	"github.com/AnixOps/anix-agent/v5/api/panel"
+	"github.com/AnixOps/anix-agent/v5/conf"
 	vCore "github.com/AnixOps/anix-agent/v5/core"
 	"github.com/AnixOps/anix-agent/v5/internal/legacyforwarding"
+	"github.com/AnixOps/anix-control/sdk/agentcontrol"
 )
 
 type legacyForwardingFixture struct {
@@ -90,10 +95,21 @@ type compoundForwardingMesh struct {
 	modes   []vCore.MeshForwardingMode
 	handled bool
 	err     error
+	holds   []forwardingHoldCall
 }
 
-func (f *compoundForwardingMesh) ApplyMeshForwarding(_ context.Context, _ []panel.MeshNetwork, _ json.RawMessage, mode vCore.MeshForwardingMode) (bool, error) {
+type forwardingHoldCall struct {
+	revision uint64
+	networks []panel.MeshNetwork
+	region   json.RawMessage
+}
+
+func (f *compoundForwardingMesh) ApplyMeshForwarding(ctx context.Context, networks []panel.MeshNetwork, region json.RawMessage, mode vCore.MeshForwardingMode) (bool, error) {
 	f.modes = append(f.modes, mode)
+	if mode == vCore.MeshForwardingHold {
+		_, snapshot, _, _ := agentapi.LiveConfigDelivery(ctx)
+		f.holds = append(f.holds, forwardingHoldCall{snapshot.GetConfigRevision(), networks, region})
+	}
 	return f.handled, f.err
 }
 
@@ -125,4 +141,87 @@ func TestMeshRoutesReplacementEqualityAndHoldToCompoundApplier(t *testing.T) {
 	require.ErrorIs(t, component.applySnapshot(held, true), kernel.err)
 	require.Equal(t, vCore.MeshForwardingHold, kernel.modes[2])
 	require.Len(t, ordinary.applied, 1, "an uncertain shutdown cannot trigger an ordinary PUT")
+	component.retry()
+	require.Len(t, kernel.modes, 3, "a hold without a live receipt cannot retry")
+}
+
+func TestMeshRetriesFailedWithdrawalOnlyWhileHoldDeliveryIsLive(t *testing.T) {
+	if meshPlatform != "linux" {
+		t.Skip("compound forwarding is Linux only")
+	}
+	fixture := newStreamNodeFixture(t, agenttest.ModeRequired, agentcontrol.CapabilityConfig, agentcontrol.CapabilityUsers)
+	ordinary := &fakeMesh{supported: true}
+	kernel := &compoundForwardingMesh{fakeMesh: ordinary}
+	core := struct {
+		*recordingCore
+		*compoundForwardingMesh
+	}{fixture.core, kernel}
+	networks := legacyForwardingNetworks(false)
+	initial := proxyDocument(443)
+	initial["mesh"] = map[string]any{"networks": networks}
+	fixture.control.SetDesiredConfig(agenttest.Snapshot(3, initial), false)
+	node := New()
+	require.NoError(t, node.Start([]conf.NodeConfig{fixture.nodeConfig(t)}, core))
+	t.Cleanup(node.Close)
+	plane := node.dataPlanes[0]
+	component := plane.mesh
+	withdrawalErr := errors.New("withdrawal unconfirmed")
+	push := func(revision uint64, mesh any) {
+		t.Helper()
+		document := proxyDocument(443)
+		document["mesh"] = mesh
+		fixture.control.SetDesiredConfig(agenttest.Snapshot(revision, document), true)
+		require.Eventually(t, func() bool {
+			status := lastStatus(fixture.control)
+			return status != nil && status.ConfigRevision == revision && !status.Applied
+		}, 5*time.Second, 10*time.Millisecond)
+	}
+	hold := map[string]any{
+		"hold": true, "networks": []any{},
+		"region":            map[string]string{"code": "eu"},
+		"legacy_forwarding": map[string]any{"version": 1, "pairs": []string{"ignored"}},
+	}
+	failWithdrawal := func() {
+		component.runMu.Lock()
+		defer component.runMu.Unlock()
+		kernel.handled, kernel.err = true, withdrawalErr
+	}
+	check := func(revisions ...uint64) {
+		t.Helper()
+		component.runMu.Lock()
+		defer component.runMu.Unlock()
+		require.True(t, component.hold)
+		require.Equal(t, [][]panel.MeshNetwork{networks}, ordinary.applied)
+		require.Len(t, kernel.modes, 1+len(revisions))
+		require.Len(t, kernel.holds, len(revisions))
+		for i, revision := range revisions {
+			require.Equal(t, forwardingHoldCall{revision: revision}, kernel.holds[i])
+		}
+	}
+
+	failWithdrawal()
+	push(4, hold)
+	require.Contains(t, lastStatus(fixture.control).GetError(), withdrawalErr.Error())
+	check(4)
+
+	component.runMu.Lock()
+	kernel.err = nil
+	component.runMu.Unlock()
+	component.retry()
+	component.retry()
+	check(4, 4)
+
+	failWithdrawal()
+	push(5, hold)
+	push(6, "invalid mesh member")
+	component.retry()
+	check(4, 4, 5)
+
+	push(7, hold)
+	fixture.control.RefuseStreams(true)
+	require.Eventually(t, func() bool {
+		return plane.mode(agentcontrol.CapabilityConfig) != agentapi.DataPlaneStream
+	}, 5*time.Second, 10*time.Millisecond)
+	component.retry()
+	check(4, 4, 5, 7)
 }

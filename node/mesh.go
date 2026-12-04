@@ -60,6 +60,9 @@ type meshComponent struct {
 	// hold: the panel's last delivery asked to keep the networks as they
 	// are (panel.Mesh.Hold); member stays the one applied before it.
 	hold bool
+	// heldRevokeCtx carries the live delivery of an unconfirmed withdrawal.
+	// It is protected by runMu.
+	heldRevokeCtx context.Context
 	// bridgedPath records the networks that ran an external bridge on a
 	// kernel that takes external_bridge; empty is defaultBridgedPath.
 	bridgedPath string
@@ -190,9 +193,8 @@ func (c *meshComponent) loop() {
 	}
 }
 
-// retry applies the member again once what held it back is gone: an
-// updated kernel has the mesh or takes native_keys, or the existing
-// program was taken over.
+// retry checks for a pending withdrawal during a hold. Otherwise it
+// reapplies the member once the kernel or takeover allows it.
 func (c *meshComponent) retry() {
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
@@ -200,8 +202,14 @@ func (c *meshComponent) retry() {
 	member, err, held, legacyAlert, keptRefused := c.member, c.err, c.held, c.legacyAlert, c.keptRefused
 	onHold := c.hold
 	c.mu.Unlock()
-	// Nothing is reapplied while the panel holds the networks.
 	if onHold {
+		if c.heldRevokeCtx != nil {
+			if _, snapshot, _, _ := agentapi.LiveConfigDelivery(c.heldRevokeCtx); snapshot == nil {
+				c.heldRevokeCtx = nil
+			} else if _, err := c.applyForwarding(c.heldRevokeCtx, nil, nil, vCore.MeshForwardingHold); err == nil {
+				c.heldRevokeCtx = nil
+			}
+		}
 		return
 	}
 	// A held network waits for an updated kernel: no reapplying the others
@@ -244,6 +252,7 @@ func (c *meshComponent) applySnapshotContext(ctx context.Context, snapshot *agen
 	}
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
+	c.heldRevokeCtx = nil
 	c.mu.Lock()
 	if member != nil && member.Hold {
 		// Hold ignores delivered networks, region and takeover. A live
@@ -256,8 +265,15 @@ func (c *meshComponent) applySnapshotContext(ctx context.Context, snapshot *agen
 			c.logger().Info("The panel holds the mesh networks: keeping them as they are and ignoring this delivery")
 			c.signal()
 		}
-		_, err = c.applyForwarding(ctx, nil, nil, vCore.MeshForwardingHold)
-		return err
+		handled, revokeErr := c.applyForwarding(ctx, nil, nil, vCore.MeshForwardingHold)
+		if handled && revokeErr != nil {
+			// The delivery itself expires independently of the caller.
+			retryCtx := context.WithoutCancel(ctx)
+			if _, liveSnapshot, _, _ := agentapi.LiveConfigDelivery(retryCtx); liveSnapshot == snapshot {
+				c.heldRevokeCtx = retryCtx
+			}
+		}
+		return revokeErr
 	}
 	ended := c.hold
 	c.hold = false
