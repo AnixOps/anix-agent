@@ -11,6 +11,11 @@
   the capability per authenticated Control stream and applies it only after
   negotiation. The setting defaults to off.
 
+### Fixed
+
+- Mesh: retry a failed forwarding withdrawal during a hold while its Control
+  configuration is still current on the authenticated stream.
+
 ## 5.0.14 - 2026-11-29
 
 ### Added
