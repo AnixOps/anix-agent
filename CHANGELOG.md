@@ -6,10 +6,10 @@
 
 - Mesh: pass expiring `address_allocations` from Control to a kernel that
   advertises `mesh_address_allocations`, for explicitly managed networks.
-- Mesh: validate the staged legacy forwarding contract from Control. It is
-  unavailable for kernel application in this release. Staged request assembly
-  checks live capabilities and can represent withdrawal independently of an
-  ordinary network change.
+- Mesh: prepare same-transaction legacy forwarding apply and withdrawal for
+  opted-in Control sessions and compatible managed kernels. This release
+  does not advertise the forwarding capability. It validates optional managed
+  gateway records against the delivered routes and native key roster.
 
 ## 5.0.14 - 2026-11-29
 

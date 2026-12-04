@@ -44,7 +44,7 @@ type meshComponent struct {
 	core     vCore.MeshApplier
 	takeover *mesh.Takeover
 
-	// runMu serializes run: a snapshot and the retry loop may race.
+	// runMu serializes snapshot decisions, retry and kernel mesh apply.
 	runMu      sync.Mutex
 	mu         sync.Mutex
 	client     *agentapi.Client
@@ -194,6 +194,8 @@ func (c *meshComponent) loop() {
 // updated kernel has the mesh or takes native_keys, or the existing
 // program was taken over.
 func (c *meshComponent) retry() {
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
 	c.mu.Lock()
 	member, err, held, legacyAlert, keptRefused := c.member, c.err, c.held, c.legacyAlert, c.keptRefused
 	onHold := c.hold
@@ -212,7 +214,7 @@ func (c *meshComponent) retry() {
 		}
 	}
 	if legacyAlert != "" || keptRefused || (member != nil && (freed || errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending))) {
-		_ = c.run(member, nil)
+		_ = c.runLocked(context.Background(), member, nil)
 	}
 }
 
@@ -223,6 +225,13 @@ func (c *meshComponent) apply(snapshot *agentv1pb.ConfigSnapshot) error {
 }
 
 func (c *meshComponent) applySnapshot(snapshot *agentv1pb.ConfigSnapshot, fromControl bool) error {
+	return c.applySnapshotContext(context.Background(), snapshot, fromControl)
+}
+
+func (c *meshComponent) applySnapshotContext(ctx context.Context, snapshot *agentv1pb.ConfigSnapshot, fromControl bool) error {
+	if !fromControl {
+		ctx = context.Background()
+	}
 	if snapshot == nil {
 		return nil
 	}
@@ -233,13 +242,13 @@ func (c *meshComponent) applySnapshot(snapshot *agentv1pb.ConfigSnapshot, fromCo
 	if member != nil && member.DropInvalidRegion() {
 		c.logger().Warn("Dropped the mesh region: it is not an object or null")
 	}
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
 	c.mu.Lock()
 	if member != nil && member.Hold {
-		// Keep what runs: no ApplyMesh, no region, no takeover check, no
-		// legacy merge, and c.member stays the one applied before, so the
-		// next real member is compared with what actually runs. With no
-		// previous member nothing is applied either (an empty list would
-		// remove the kernel's networks).
+		// Hold ignores delivered networks, region and takeover. A live
+		// withdrawal keeps the kernel's acknowledged ordinary body. With
+		// no prior forwarding, there is no kernel operation.
 		started := !c.hold
 		c.hold = true
 		c.mu.Unlock()
@@ -247,13 +256,17 @@ func (c *meshComponent) applySnapshot(snapshot *agentv1pb.ConfigSnapshot, fromCo
 			c.logger().Info("The panel holds the mesh networks: keeping them as they are and ignoring this delivery")
 			c.signal()
 		}
-		return nil
+		_, err = c.applyForwarding(ctx, nil, nil, vCore.MeshForwardingHold)
+		return err
 	}
 	ended := c.hold
 	c.hold = false
 	// A member equal to the one applied before the hold is not applied
 	// again: the kernel still runs it.
 	same := reflect.DeepEqual(member, c.member)
+	if _, _, _, forwarding := agentapi.LiveConfigDelivery(ctx); forwarding && c.err != nil {
+		same = false
+	}
 	checkForwarding := fromControl && c.negotiated
 	c.mu.Unlock()
 	if ended {
@@ -269,9 +282,10 @@ func (c *meshComponent) applySnapshot(snapshot *agentv1pb.ConfigSnapshot, fromCo
 		}
 	}
 	if same {
-		return nil
+		_, err = c.applyForwarding(ctx, nil, nil, vCore.MeshForwardingUnchanged)
+		return err
 	}
-	err = c.run(member, candidate)
+	err = c.runLocked(ctx, member, candidate)
 	c.signal()
 	if errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending) {
 		return nil
@@ -283,12 +297,22 @@ func (c *meshComponent) applySnapshot(snapshot *agentv1pb.ConfigSnapshot, fromCo
 // runs: joining its network next to it would put two nodes on one address.
 var errTakeoverPending = errors.New("the existing mesh program still runs; take it over with `anix-agent mesh takeover` (as root)")
 
-// run gives the kernel the networks, unless the kernel has no mesh or the
-// existing program the member names still runs. A kernel that does not
-// take native_keys gets no managed network: it would admit any node.
+func (c *meshComponent) applyForwarding(ctx context.Context, networks []panel.MeshNetwork, region json.RawMessage, mode vCore.MeshForwardingMode) (bool, error) {
+	if applier, ok := c.core.(vCore.MeshForwardingApplier); ok && meshPlatform == "linux" {
+		return applier.ApplyMeshForwarding(ctx, networks, region, mode)
+	}
+	return false, nil
+}
+
 func (c *meshComponent) run(member *panel.Mesh, candidate *legacyforwarding.Plan) error {
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
+	return c.runLocked(context.Background(), member, candidate)
+}
+
+// runLocked gives the kernel the final merged/admissible networks with the
+// associated forwarding generation when available. c.runMu is held.
+func (c *meshComponent) runLocked(ctx context.Context, member *panel.Mesh, candidate *legacyforwarding.Plan) error {
 	var networks []panel.MeshNetwork
 	took := &panel.MeshTakeoverResult{}
 	if member != nil {
@@ -325,21 +349,31 @@ func (c *meshComponent) run(member *panel.Mesh, candidate *legacyforwarding.Plan
 	keptRefused := false
 	switch {
 	case len(networks) > 0 && !c.core.MeshSupported():
-		err = vCore.ErrMeshUnsupported
+		_, err = c.applyForwarding(ctx, nil, nil, vCore.MeshForwardingHold)
+		if err == nil {
+			err = vCore.ErrMeshUnsupported
+		}
 	case len(networks) > 0 && took.Error != "":
-		err = errTakeoverPending
+		_, err = c.applyForwarding(ctx, nil, nil, vCore.MeshForwardingHold)
+		if err == nil {
+			err = errTakeoverPending
+		}
 	default:
 		networks, held = c.admissible(networks)
 		var region json.RawMessage
 		if member != nil {
 			region = member.Region
 		}
-		c.core.SetMeshRegion(region)
-		err = c.core.ApplyMesh(networks)
+		handled, applyErr := c.applyForwarding(ctx, networks, region, vCore.MeshForwardingReplace)
+		err = applyErr
+		if !handled {
+			c.core.SetMeshRegion(region)
+			err = c.core.ApplyMesh(networks)
+		}
 		if err == nil || plan.kept == 0 {
 			c.keptRefusalWarned = ""
 		}
-		if err != nil && plan.kept > 0 && !errors.Is(err, vCore.ErrMeshUnsupported) {
+		if !handled && err != nil && plan.kept > 0 && !errors.Is(err, vCore.ErrMeshUnsupported) {
 			// The kept network comes from the node, not the panel: the
 			// kernel's text goes to the log only.
 			refusal := err

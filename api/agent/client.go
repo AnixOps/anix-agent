@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AnixOps/anix-agent/v5/internal/legacyforwarding"
 	agentcontrol "github.com/AnixOps/anix-control/sdk/agentcontrol"
 	agentv1pb "github.com/AnixOps/anix-control/sdk/api/agent/v1"
 	log "github.com/sirupsen/logrus"
@@ -736,7 +737,8 @@ func (c *Client) runSession() (bool, error) {
 	c.setConnected(helloAck.SessionId, stream, helloCapabilities, helloAck.ServerCapabilities)
 	if c.dataPlane != nil {
 		c.dataPlane.sessionStarted(helloAck.SessionId, negotiatedCapabilities(helloCapabilities, helloAck.ServerCapabilities),
-			agentcontrol.TransientReportAcks(helloCapabilities, helloAck.ServerCapabilities))
+			agentcontrol.TransientReportAcks(helloCapabilities, helloAck.ServerCapabilities),
+			agentcontrol.Negotiated(helloCapabilities, helloAck.ServerCapabilities, legacyforwarding.Feature))
 		defer c.dataPlane.sessionEnded(helloAck.SessionId)
 	}
 	connectedAt = time.Now()

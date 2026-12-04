@@ -1,0 +1,620 @@
+{
+  "vectors": [
+    {
+      "name": "absent",
+      "request": {
+        "networks": [
+          {
+            "tag": "mesh-cn",
+            "config_version": 1,
+            "network": {
+              "name": "r30-home",
+              "secret": "fixture-only",
+              "kind": "managed",
+              "secure_mode": true,
+              "native_keys": [
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+              ]
+            },
+            "node": {
+              "address": "10.150.0.5/16",
+              "role": "full",
+              "listen": [
+                {
+                  "transport": "tcp"
+                }
+              ]
+            },
+            "peers": []
+          },
+          {
+            "tag": "mesh-old",
+            "config_version": 1,
+            "network": {
+              "name": "r30-old",
+              "secret": "fixture-only",
+              "kind": "legacy",
+              "secure_mode": false
+            },
+            "node": {
+              "address": "10.80.0.5/24",
+              "role": "full",
+              "listen": [
+                {
+                  "transport": "tcp"
+                }
+              ]
+            },
+            "peers": []
+          }
+        ],
+        "legacy_forwarding": {
+          "version": 1,
+          "pairs": [
+            {
+              "bridge_id": "bridge-9",
+              "managed": {
+                "id": "region-4",
+                "tag": "mesh-cn"
+              },
+              "legacy": {
+                "id": "legacy-7",
+                "tag": "mesh-old"
+              },
+              "to_managed": [
+                {
+                  "class": "legacy_subnet",
+                  "cidr": "172.20.40.0/24"
+                },
+                {
+                  "class": "legacy_virtual",
+                  "cidr": "10.80.0.0/24"
+                }
+              ],
+              "to_legacy": [
+                {
+                  "class": "host_group_supernet",
+                  "cidr": "10.127.0.0/16"
+                },
+                {
+                  "class": "region",
+                  "cidr": "10.150.0.0/16"
+                },
+                {
+                  "class": "region",
+                  "cidr": "10.151.0.0/16"
+                }
+              ],
+              "digest": "7f4985ac4684f9819b159d91d724ffb9e9f284def80a312d7ae6c395c169c39a"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "remote",
+      "request": {
+        "networks": [
+          {
+            "tag": "mesh-cn",
+            "config_version": 1,
+            "network": {
+              "name": "r30-home",
+              "secret": "fixture-only",
+              "kind": "managed",
+              "secure_mode": true,
+              "native_keys": [
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+              ]
+            },
+            "node": {
+              "address": "10.150.0.5/16",
+              "role": "full",
+              "listen": [
+                {
+                  "transport": "tcp"
+                }
+              ]
+            },
+            "peers": []
+          },
+          {
+            "tag": "mesh-old",
+            "config_version": 1,
+            "network": {
+              "name": "r30-old",
+              "secret": "fixture-only",
+              "kind": "legacy",
+              "secure_mode": false
+            },
+            "node": {
+              "address": "10.80.0.5/24",
+              "role": "full",
+              "listen": [
+                {
+                  "transport": "tcp"
+                }
+              ]
+            },
+            "peers": []
+          }
+        ],
+        "legacy_forwarding": {
+          "version": 1,
+          "pairs": [
+            {
+              "bridge_id": "bridge-9",
+              "managed": {
+                "id": "region-4",
+                "tag": "mesh-cn"
+              },
+              "legacy": {
+                "id": "legacy-7",
+                "tag": "mesh-old"
+              },
+              "to_managed": [
+                {
+                  "class": "legacy_subnet",
+                  "cidr": "172.20.40.0/24"
+                },
+                {
+                  "class": "legacy_virtual",
+                  "cidr": "10.80.0.0/24"
+                }
+              ],
+              "to_legacy": [
+                {
+                  "class": "host_group_supernet",
+                  "cidr": "10.127.0.0/16"
+                },
+                {
+                  "class": "region",
+                  "cidr": "10.150.0.0/16"
+                },
+                {
+                  "class": "region",
+                  "cidr": "10.151.0.0/16"
+                }
+              ],
+              "digest": "3ae14f6af6c1cc14451d0a519c58ea1c6c7bae523378afcc982e27cbeffc8b56",
+              "managed_gateways": [
+                {
+                  "kind": "remote_region",
+                  "id": "region-5",
+                  "cidr": "10.151.0.0/16",
+                  "key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "redundant",
+      "request": {
+        "networks": [
+          {
+            "tag": "mesh-cn",
+            "config_version": 1,
+            "network": {
+              "name": "r30-home",
+              "secret": "fixture-only",
+              "kind": "managed",
+              "secure_mode": true,
+              "native_keys": [
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+              ]
+            },
+            "node": {
+              "address": "10.150.0.5/16",
+              "role": "full",
+              "listen": [
+                {
+                  "transport": "tcp"
+                }
+              ]
+            },
+            "peers": []
+          },
+          {
+            "tag": "mesh-old",
+            "config_version": 1,
+            "network": {
+              "name": "r30-old",
+              "secret": "fixture-only",
+              "kind": "legacy",
+              "secure_mode": false
+            },
+            "node": {
+              "address": "10.80.0.5/24",
+              "role": "full",
+              "listen": [
+                {
+                  "transport": "tcp"
+                }
+              ]
+            },
+            "peers": []
+          }
+        ],
+        "legacy_forwarding": {
+          "version": 1,
+          "pairs": [
+            {
+              "bridge_id": "bridge-9",
+              "managed": {
+                "id": "region-4",
+                "tag": "mesh-cn"
+              },
+              "legacy": {
+                "id": "legacy-7",
+                "tag": "mesh-old"
+              },
+              "to_managed": [
+                {
+                  "class": "legacy_subnet",
+                  "cidr": "172.20.40.0/24"
+                },
+                {
+                  "class": "legacy_virtual",
+                  "cidr": "10.80.0.0/24"
+                }
+              ],
+              "to_legacy": [
+                {
+                  "class": "host_group_supernet",
+                  "cidr": "10.127.0.0/16"
+                },
+                {
+                  "class": "region",
+                  "cidr": "10.150.0.0/16"
+                },
+                {
+                  "class": "region",
+                  "cidr": "10.151.0.0/16"
+                }
+              ],
+              "digest": "e2c4eda561371fe88986e70a630dbaa9868d083952c3ff963f3643bebb522fe3",
+              "managed_gateways": [
+                {
+                  "kind": "remote_region",
+                  "id": "region-5",
+                  "cidr": "10.151.0.0/16",
+                  "key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+                },
+                {
+                  "kind": "remote_region",
+                  "id": "region-5",
+                  "cidr": "10.151.0.0/16",
+                  "key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "remote_and_group",
+      "request": {
+        "networks": [
+          {
+            "tag": "mesh-cn",
+            "config_version": 1,
+            "network": {
+              "name": "r30-home",
+              "secret": "fixture-only",
+              "kind": "managed",
+              "secure_mode": true,
+              "native_keys": [
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+              ]
+            },
+            "node": {
+              "address": "10.150.0.5/16",
+              "role": "full",
+              "listen": [
+                {
+                  "transport": "tcp"
+                }
+              ]
+            },
+            "peers": []
+          },
+          {
+            "tag": "mesh-old",
+            "config_version": 1,
+            "network": {
+              "name": "r30-old",
+              "secret": "fixture-only",
+              "kind": "legacy",
+              "secure_mode": false
+            },
+            "node": {
+              "address": "10.80.0.5/24",
+              "role": "full",
+              "listen": [
+                {
+                  "transport": "tcp"
+                }
+              ]
+            },
+            "peers": []
+          }
+        ],
+        "legacy_forwarding": {
+          "version": 1,
+          "pairs": [
+            {
+              "bridge_id": "bridge-9",
+              "managed": {
+                "id": "region-4",
+                "tag": "mesh-cn"
+              },
+              "legacy": {
+                "id": "legacy-7",
+                "tag": "mesh-old"
+              },
+              "to_managed": [
+                {
+                  "class": "legacy_subnet",
+                  "cidr": "172.20.40.0/24"
+                },
+                {
+                  "class": "legacy_virtual",
+                  "cidr": "10.80.0.0/24"
+                }
+              ],
+              "to_legacy": [
+                {
+                  "class": "host_group_supernet",
+                  "cidr": "10.127.0.0/16"
+                },
+                {
+                  "class": "region",
+                  "cidr": "10.150.0.0/16"
+                },
+                {
+                  "class": "region",
+                  "cidr": "10.151.0.0/16"
+                }
+              ],
+              "digest": "67104e1bb360fd3713898b6cae28fa3841fdbb475dbec9022b72c0587b3e96d9",
+              "managed_gateways": [
+                {
+                  "kind": "remote_region",
+                  "id": "region-5",
+                  "cidr": "10.151.0.0/16",
+                  "key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+                },
+                {
+                  "kind": "host_group",
+                  "id": "group-12",
+                  "cidr": "10.127.2.0/24",
+                  "key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "rotated",
+      "request": {
+        "networks": [
+          {
+            "tag": "mesh-cn",
+            "config_version": 1,
+            "network": {
+              "name": "r30-home",
+              "secret": "fixture-only",
+              "kind": "managed",
+              "secure_mode": true,
+              "native_keys": [
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+              ]
+            },
+            "node": {
+              "address": "10.150.0.5/16",
+              "role": "full",
+              "listen": [
+                {
+                  "transport": "tcp"
+                }
+              ]
+            },
+            "peers": []
+          },
+          {
+            "tag": "mesh-old",
+            "config_version": 1,
+            "network": {
+              "name": "r30-old",
+              "secret": "fixture-only",
+              "kind": "legacy",
+              "secure_mode": false
+            },
+            "node": {
+              "address": "10.80.0.5/24",
+              "role": "full",
+              "listen": [
+                {
+                  "transport": "tcp"
+                }
+              ]
+            },
+            "peers": []
+          }
+        ],
+        "legacy_forwarding": {
+          "version": 1,
+          "pairs": [
+            {
+              "bridge_id": "bridge-9",
+              "managed": {
+                "id": "region-4",
+                "tag": "mesh-cn"
+              },
+              "legacy": {
+                "id": "legacy-7",
+                "tag": "mesh-old"
+              },
+              "to_managed": [
+                {
+                  "class": "legacy_subnet",
+                  "cidr": "172.20.40.0/24"
+                },
+                {
+                  "class": "legacy_virtual",
+                  "cidr": "10.80.0.0/24"
+                }
+              ],
+              "to_legacy": [
+                {
+                  "class": "host_group_supernet",
+                  "cidr": "10.127.0.0/16"
+                },
+                {
+                  "class": "region",
+                  "cidr": "10.150.0.0/16"
+                },
+                {
+                  "class": "region",
+                  "cidr": "10.151.0.0/16"
+                }
+              ],
+              "digest": "5a07b9b5dfda61dc21f942182d3a66abbd40a1ee11d441d483f32d684357b95b",
+              "managed_gateways": [
+                {
+                  "kind": "remote_region",
+                  "id": "region-5",
+                  "cidr": "10.151.0.0/16",
+                  "key": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "reassigned",
+      "request": {
+        "networks": [
+          {
+            "tag": "mesh-cn",
+            "config_version": 1,
+            "network": {
+              "name": "r30-home",
+              "secret": "fixture-only",
+              "kind": "managed",
+              "secure_mode": true,
+              "native_keys": [
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+              ]
+            },
+            "node": {
+              "address": "10.150.0.5/16",
+              "role": "full",
+              "listen": [
+                {
+                  "transport": "tcp"
+                }
+              ]
+            },
+            "peers": []
+          },
+          {
+            "tag": "mesh-old",
+            "config_version": 1,
+            "network": {
+              "name": "r30-old",
+              "secret": "fixture-only",
+              "kind": "legacy",
+              "secure_mode": false
+            },
+            "node": {
+              "address": "10.80.0.5/24",
+              "role": "full",
+              "listen": [
+                {
+                  "transport": "tcp"
+                }
+              ]
+            },
+            "peers": []
+          }
+        ],
+        "legacy_forwarding": {
+          "version": 1,
+          "pairs": [
+            {
+              "bridge_id": "bridge-9",
+              "managed": {
+                "id": "region-4",
+                "tag": "mesh-cn"
+              },
+              "legacy": {
+                "id": "legacy-7",
+                "tag": "mesh-old"
+              },
+              "to_managed": [
+                {
+                  "class": "legacy_subnet",
+                  "cidr": "172.20.40.0/24"
+                },
+                {
+                  "class": "legacy_virtual",
+                  "cidr": "10.80.0.0/24"
+                }
+              ],
+              "to_legacy": [
+                {
+                  "class": "host_group_supernet",
+                  "cidr": "10.127.0.0/16"
+                },
+                {
+                  "class": "region",
+                  "cidr": "10.150.0.0/16"
+                },
+                {
+                  "class": "region",
+                  "cidr": "10.151.0.0/16"
+                }
+              ],
+              "digest": "ea5572d9157533104a1f608e32bd1208c70c420229c99fc6d5fda41f2f82c860",
+              "managed_gateways": [
+                {
+                  "kind": "remote_region",
+                  "id": "region-5",
+                  "cidr": "10.151.0.0/16",
+                  "key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+                },
+                {
+                  "kind": "host_group",
+                  "id": "group-12",
+                  "cidr": "10.127.3.0/24",
+                  "key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

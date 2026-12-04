@@ -138,6 +138,15 @@ func (n *nodeDataPlane) ApplyConfig(ctx context.Context, snapshot *agentv1pb.Con
 	return n.applyConfig(ctx, snapshot, true)
 }
 
+// ApplySameConfig revalidates only live mesh forwarding when ordinary
+// configuration already matches this delivery.
+func (n *nodeDataPlane) ApplySameConfig(ctx context.Context, snapshot *agentv1pb.ConfigSnapshot) error {
+	if n.mesh != nil {
+		return n.mesh.applySnapshotContext(ctx, snapshot, true)
+	}
+	return nil
+}
+
 func (n *nodeDataPlane) applyConfig(ctx context.Context, snapshot *agentv1pb.ConfigSnapshot, fromControl bool) error {
 	if n.forward != nil {
 		// The forwarding member first: a malformed one refuses the
@@ -178,7 +187,7 @@ func (n *nodeDataPlane) applyConfig(ctx context.Context, snapshot *agentv1pb.Con
 		errs = append(errs, err)
 	}
 	if n.mesh != nil {
-		if err := n.mesh.applySnapshot(snapshot, fromControl); err != nil {
+		if err := n.mesh.applySnapshotContext(ctx, snapshot, fromControl); err != nil {
 			errs = append(errs, fmt.Errorf("mesh: %w", err))
 		}
 	}
@@ -719,12 +728,13 @@ func (n *nodeDataPlane) finishStart(ctx context.Context, persistedConfig *agentv
 	switch {
 	case configMode == agentapi.DataPlaneStream:
 		configCtx, cancel := context.WithTimeout(ctx, streamConfigWait)
-		snapshot, err := plane.TakeConfig(configCtx)
+		delivery, err := plane.TakeConfigDelivery(configCtx)
 		cancel()
 		if err != nil {
 			return fmt.Errorf("node %d: Control negotiated config.v1 but sent no configuration snapshot within %s: %w", n.nodeID, streamConfigWait, err)
 		}
-		applyErr := n.ApplyConfig(ctx, snapshot)
+		snapshot := delivery.Snapshot()
+		applyErr := n.ApplyConfig(delivery.ApplyContext(ctx), snapshot)
 		// Control hears of a failure (config_apply_failed); the node
 		// stays connected and applies the next snapshot or kernel.
 		plane.ConfigResult(snapshot, applyErr)

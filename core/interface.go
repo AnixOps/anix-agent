@@ -81,6 +81,23 @@ type TemporaryProxyApplier interface {
 	ApplyTemporaryProxies(proxies []panel.TemporaryProxy) error
 }
 
+// MeshForwardingMode selects the ordinary configuration for a forwarding
+// transaction. Hold clears forwarding and keeps the acknowledged networks.
+type MeshForwardingMode uint8
+
+const (
+	MeshForwardingReplace MeshForwardingMode = iota
+	MeshForwardingUnchanged
+	MeshForwardingHold
+)
+
+// MeshForwardingApplier is an optional extension of the selected mesh core.
+// A handled error cannot fall back to an ordinary PUT, which would lose
+// control of a possibly installed forwarding plan.
+type MeshForwardingApplier interface {
+	ApplyMeshForwarding(ctx context.Context, networks []panel.MeshNetwork, region json.RawMessage, mode MeshForwardingMode) (handled bool, err error)
+}
+
 // MeshApplier runs the node's intranet mesh networks (the member "mesh").
 type MeshApplier interface {
 	// MeshSupported tells whether the running kernel has the mesh.

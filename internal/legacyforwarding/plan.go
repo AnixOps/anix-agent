@@ -48,12 +48,13 @@ type legacyForwardingSection struct {
 }
 
 type legacyForwardingPair struct {
-	BridgeID  string                   `json:"bridge_id"`
-	Managed   legacyForwardingEndpoint `json:"managed"`
-	Legacy    legacyForwardingEndpoint `json:"legacy"`
-	ToManaged []legacyForwardingPrefix `json:"to_managed"`
-	ToLegacy  []legacyForwardingPrefix `json:"to_legacy"`
-	Digest    string                   `json:"digest"`
+	BridgeID        string                   `json:"bridge_id"`
+	Managed         legacyForwardingEndpoint `json:"managed"`
+	Legacy          legacyForwardingEndpoint `json:"legacy"`
+	ToManaged       []legacyForwardingPrefix `json:"to_managed"`
+	ToLegacy        []legacyForwardingPrefix `json:"to_legacy"`
+	ManagedGateways managedGateways          `json:"managed_gateways,omitempty"`
+	Digest          string                   `json:"digest"`
 }
 
 type legacyForwardingEndpoint struct {
@@ -125,9 +126,13 @@ func Parse(document []byte, original []panel.MeshNetwork) (*Plan, error) {
 }
 
 func (plan *Plan) validate() error {
-	rows := 0
+	rows, gateways := 0, 0
 	for _, pair := range plan.pairs {
 		rows += len(pair.ToManaged) + len(pair.ToLegacy)
+		gateways += len(pair.ManagedGateways)
+	}
+	if gateways > maxManagedGateways {
+		return errors.New("legacy forwarding exceeds managed gateway limit")
 	}
 	if len(plan.pairs) > maxLegacyForwardingPairs || rows > maxLegacyForwardingRows {
 		return errors.New("legacy forwarding exceeds pair or prefix limits")
@@ -166,6 +171,9 @@ func (plan *Plan) validate() error {
 			}
 		}
 		managedPrefixes = append(managedPrefixes, managed...)
+		if err := pair.validateManagedGateways(); err != nil {
+			return err
+		}
 		if pair.Digest != legacyForwardingDigest(pair) {
 			return errors.New("legacy forwarding pair digest mismatch")
 		}
@@ -186,10 +194,8 @@ func parseLegacyForwardingPrefixes(rows []legacyForwardingPrefix, toManaged bool
 	prefixes := make([]netip.Prefix, 0, len(rows))
 	hostGroups := map[bool]bool{}
 	for _, row := range rows {
-		prefix, err := netip.ParsePrefix(row.CIDR)
-		if err != nil || prefix.String() != row.CIDR || prefix != prefix.Masked() || !slices.ContainsFunc(legacyForwardingIntranet, func(scope netip.Prefix) bool {
-			return scope.Bits() <= prefix.Bits() && scope.Contains(prefix.Addr())
-		}) || legacyForwardingOverlap(prefixes, prefix) {
+		prefix, valid := canonicalIntranetPrefix(row.CIDR)
+		if !valid || legacyForwardingOverlap(prefixes, prefix) {
 			return nil, errors.New("legacy forwarding requires disjoint canonical intranet CIDRs")
 		}
 		switch {
@@ -203,6 +209,14 @@ func parseLegacyForwardingPrefixes(rows []legacyForwardingPrefix, toManaged bool
 		prefixes = append(prefixes, prefix)
 	}
 	return prefixes, nil
+}
+
+func canonicalIntranetPrefix(value string) (netip.Prefix, bool) {
+	prefix, err := netip.ParsePrefix(value)
+	return prefix, err == nil && prefix.String() == value && prefix == prefix.Masked() &&
+		slices.ContainsFunc(legacyForwardingIntranet, func(scope netip.Prefix) bool {
+			return scope.Bits() <= prefix.Bits() && scope.Contains(prefix.Addr())
+		})
 }
 
 func legacyForwardingOverlap(prefixes []netip.Prefix, prefix netip.Prefix) bool {
@@ -221,6 +235,9 @@ func legacyForwardingDigest(pair legacyForwardingPair) string {
 		for _, row := range sortedPrefixes(direction.rows) {
 			_, _ = record.WriteString(direction.name + "\t" + row.Class + "\t" + row.CIDR + "\n")
 		}
+	}
+	for _, row := range sortedManagedGateways(pair.ManagedGateways) {
+		_, _ = record.WriteString("managed_gateway\t" + row.Kind + "\t" + row.ID + "\t" + row.CIDR + "\t" + row.Key + "\n")
 	}
 	digest := sha256.Sum256([]byte(record.String()))
 	return hex.EncodeToString(digest[:])
@@ -244,6 +261,7 @@ func (plan *Plan) CanonicalSection() (json.RawMessage, error) {
 		for i := range pairs {
 			pairs[i].ToManaged = sortedPrefixes(pairs[i].ToManaged)
 			pairs[i].ToLegacy = sortedPrefixes(pairs[i].ToLegacy)
+			pairs[i].ManagedGateways = sortedManagedGateways(pairs[i].ManagedGateways)
 		}
 		slices.SortFunc(pairs, func(a, b legacyForwardingPair) int {
 			return cmp.Or(
@@ -268,7 +286,11 @@ func compareCanonicalIDs(a, b string) int {
 func (plan *Plan) Bind(original, submitted []panel.MeshNetwork) error {
 	for _, pair := range plan.pairs {
 		managed, ok := legacyForwardingNetwork(pair.Managed.Tag, original, submitted)
-		if !ok || managed.Kind != panel.MeshKindManaged || !managed.SecureMode || !forwardingNativeKeys(managed.NativeKeys) {
+		if !ok || managed.Kind != panel.MeshKindManaged || !managed.SecureMode {
+			return errors.New("legacy forwarding requires an explicit secure managed Control network")
+		}
+		keys := forwardingNativeKeys(managed.NativeKeys)
+		if len(keys) == 0 {
 			return errors.New("legacy forwarding requires an explicit secure managed Control network")
 		}
 		legacy, ok := legacyForwardingNetwork(pair.Legacy.Tag, original, submitted)
@@ -277,6 +299,9 @@ func (plan *Plan) Bind(original, submitted []panel.MeshNetwork) error {
 		}
 		if !pair.matchesVirtualNetworks(managed, legacy) {
 			return errors.New("legacy forwarding virtual prefixes do not match the Control networks")
+		}
+		if err := pair.bindManagedGateways(managed, keys); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -301,12 +326,14 @@ func legacyForwardingNetwork(tag string, original, submitted []panel.MeshNetwork
 	return expected, ok && present && reflect.DeepEqual(expected, actual)
 }
 
-func forwardingNativeKeys(raw []byte) bool {
+func forwardingNativeKeys(raw []byte) []string {
 	var keys []string
-	if err := jsonv2.Unmarshal(raw, &keys); err != nil || len(keys) == 0 {
-		return false
+	if err := jsonv2.Unmarshal(raw, &keys); err != nil || slices.ContainsFunc(keys, func(key string) bool {
+		return !panel.MeshStaticKeyValid(key)
+	}) {
+		return nil
 	}
-	return !slices.ContainsFunc(keys, func(key string) bool { return !panel.MeshStaticKeyValid(key) })
+	return keys
 }
 
 func (pair legacyForwardingPair) matchesVirtualNetworks(managed, legacy panel.MeshNetwork) bool {

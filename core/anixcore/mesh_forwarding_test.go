@@ -1,17 +1,20 @@
 package anixcore
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/AnixOps/anix-agent/v5/api/panel"
+	vCore "github.com/AnixOps/anix-agent/v5/core"
 	"github.com/AnixOps/anix-agent/v5/internal/legacyforwarding"
 	agentv1pb "github.com/AnixOps/anix-control/sdk/api/agent/v1"
 	"github.com/stretchr/testify/require"
@@ -170,6 +173,293 @@ func TestAssembleLegacyForwardingRejectsUnprovenInputs(t *testing.T) {
 			request, err := assembleMeshForwardingRequest(session, capabilities, accepted, last, next, submitted, take, nil, false)
 			require.Error(t, err)
 			require.Equal(t, meshForwardingRequest{}, request)
+		})
+	}
+}
+
+func TestLiveForwardingApplyAndHoldPreserveOrdinaryBody(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the managed forwarding applier is Linux only")
+	}
+	api, server := newFakeAPI(t)
+	api.features = []string{meshFeature, meshNativeKeysFeature, meshRegionProbeFeature, legacyforwarding.Feature}
+	kernel := externalCore(t, server)
+	section, networks := forwardingRequestFixture(t)
+	region := json.RawMessage("{\"code\":\"cn\"}")
+	ctx := context.Background()
+	live := meshForwardingDelivery{
+		live: ctx, snapshot: forwardingSnapshot(t, 8, 10, networks, section, false).snapshot, control: 8, negotiated: true,
+	}
+	apply := func(mode vCore.MeshForwardingMode, source meshForwardingDelivery) (bool, error) {
+		kernel.mu.Lock()
+		defer kernel.mu.Unlock()
+		return kernel.applyMeshForwardingLocked(ctx, networks, region, mode, source)
+	}
+
+	handled, err := apply(vCore.MeshForwardingReplace, live)
+	require.False(t, handled, "an externally supervised kernel has no trusted boot epoch")
+	require.NoError(t, err)
+	require.Empty(t, api.mesh)
+
+	// Model a managed client generation against the synthetic endpoint.
+	kernel.meshKernelEpoch = 2
+	kernel.exited = make(chan struct{})
+	withoutOptIn := live
+	withoutOptIn.negotiated = false
+	handled, err = apply(vCore.MeshForwardingReplace, withoutOptIn)
+	require.False(t, handled)
+	require.NoError(t, err)
+	require.Empty(t, api.mesh)
+
+	handled, err = apply(vCore.MeshForwardingReplace, live)
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.Len(t, api.mesh, 1)
+	positive := api.mesh[0]
+	wire, err := json.Marshal(positive["legacy_forwarding"])
+	require.NoError(t, err)
+	require.JSONEq(t, string(section), string(wire))
+	require.True(t, kernel.meshForwarding.mayBeActive)
+	require.Equal(t, uint64(1), kernel.meshForwarding.last.generation)
+
+	handled, err = apply(vCore.MeshForwardingUnchanged, meshForwardingDelivery{})
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.Len(t, api.mesh, 1, "Control outage preserves the installed plan")
+
+	handled, err = apply(vCore.MeshForwardingUnchanged, withoutOptIn)
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.Len(t, api.mesh, 2)
+	wire, err = json.Marshal(api.mesh[1]["legacy_forwarding"])
+	require.NoError(t, err)
+	require.JSONEq(t, "{\"version\":1,\"pairs\":[]}", string(wire))
+	require.False(t, kernel.meshForwarding.mayBeActive)
+
+	handled, err = apply(vCore.MeshForwardingUnchanged, live)
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.Len(t, api.mesh, 3)
+	require.True(t, kernel.meshForwarding.mayBeActive)
+
+	hold := meshForwardingDelivery{
+		live: ctx, snapshot: forwardingSnapshot(t, 8, 11, nil, json.RawMessage("{\"version\":99}"), true).snapshot,
+		control: 8, negotiated: true,
+	}
+	api.mu.Lock()
+	api.meshResponseStatus = []int{http.StatusBadRequest}
+	api.mu.Unlock()
+	handled, err = apply(vCore.MeshForwardingHold, hold)
+	require.True(t, handled)
+	require.Error(t, err)
+	require.True(t, kernel.meshForwarding.mayBeActive)
+	require.Equal(t, uint64(3), kernel.meshForwarding.last.generation)
+	require.Error(t, kernel.ApplyMesh(nil), "ordinary fallback could discard the earlier active grant")
+	require.Len(t, api.mesh, 4)
+
+	api.mu.Lock()
+	api.meshResponseStatus = nil
+	api.mu.Unlock()
+	handled, err = apply(vCore.MeshForwardingHold, hold)
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.Len(t, api.mesh, 5)
+	revoked := api.mesh[4]
+	wire, err = json.Marshal(revoked["legacy_forwarding"])
+	require.NoError(t, err)
+	require.JSONEq(t, "{\"version\":1,\"pairs\":[]}", string(wire))
+	require.Equal(t, positive["networks"], revoked["networks"])
+	require.Equal(t, positive["region"], revoked["region"])
+	require.False(t, kernel.meshForwarding.mayBeActive)
+	require.Equal(t, uint64(5), kernel.meshForwarding.last.generation)
+
+	require.NoError(t, kernel.replay())
+	require.Len(t, api.mesh, 6)
+	require.NotContains(t, api.mesh[5], "legacy_forwarding", "ordinary replay never restores a plan")
+}
+
+func TestLiveForwardingUnexpectedAckFencesLaterPut(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the managed forwarding applier is Linux only")
+	}
+	api, server := newFakeAPI(t)
+	api.features = []string{meshFeature, meshNativeKeysFeature, legacyforwarding.Feature}
+	kernel := externalCore(t, server)
+	kernel.meshKernelEpoch = 1
+	kernel.exited = make(chan struct{})
+
+	ctx := context.Background()
+	section, networks := forwardingRequestFixture(t)
+	apply := func(revision uint64, section json.RawMessage) (bool, error) {
+		kernel.mu.Lock()
+		defer kernel.mu.Unlock()
+		source := meshForwardingDelivery{
+			live: ctx, snapshot: forwardingSnapshot(t, 8, revision, networks, section, false).snapshot,
+			control: 8, negotiated: true,
+		}
+		return kernel.applyMeshForwardingLocked(ctx, networks, nil, vCore.MeshForwardingReplace, source)
+	}
+	api.mu.Lock()
+	api.meshResponseStatus = []int{http.StatusAccepted}
+	api.mu.Unlock()
+	handled, err := apply(10, section)
+	require.True(t, handled)
+	require.Error(t, err)
+	require.True(t, kernel.meshForwarding.unsettled)
+	require.True(t, kernel.meshForwarding.mayBeActive)
+	require.Zero(t, kernel.meshForwarding.last.generation)
+
+	api.mu.Lock()
+	api.meshResponseStatus = nil
+	api.mu.Unlock()
+	handled, err = apply(11, nil)
+	require.True(t, handled)
+	require.ErrorContains(t, err, "unsettled")
+	require.Error(t, kernel.ApplyMesh(networks))
+	require.Len(t, api.mesh, 1, "an ordered revoke cannot be confirmed on the current generation")
+}
+
+func TestLiveForwardingRejectedOrdinaryReplacementWithdrawsOverAcknowledgedBody(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the managed forwarding applier is Linux only")
+	}
+	api, server := newFakeAPI(t)
+	api.features = []string{meshFeature, meshNativeKeysFeature, legacyforwarding.Feature}
+	kernel := externalCore(t, server)
+	kernel.meshKernelEpoch = 1
+	kernel.exited = make(chan struct{})
+	ctx := context.Background()
+	section, networks := forwardingRequestFixture(t)
+	apply := func(revision uint64, submitted []panel.MeshNetwork, section json.RawMessage) (bool, error) {
+		kernel.mu.Lock()
+		defer kernel.mu.Unlock()
+		source := meshForwardingDelivery{
+			live: ctx, snapshot: forwardingSnapshot(t, 8, revision, networks, section, false).snapshot,
+			control: 8, negotiated: true,
+		}
+		return kernel.applyMeshForwardingLocked(ctx, submitted, nil, vCore.MeshForwardingReplace, source)
+	}
+
+	api.mu.Lock()
+	api.meshResponseStatus = []int{http.StatusBadRequest}
+	api.mu.Unlock()
+	handled, err := apply(8, networks, section)
+	require.NoError(t, err)
+	require.False(t, handled, "ordinary fallback can proceed after definite refusal with no prior grant")
+	require.False(t, kernel.meshForwarding.mayBeActive)
+
+	handled, err = apply(9, networks, section)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.True(t, kernel.meshForwarding.mayBeActive)
+
+	badLocal := panel.MeshNetwork{ID: "local", Kind: panel.MeshKindLegacy,
+		Layered: json.RawMessage("{\"config_version\":99}")}
+	api.mu.Lock()
+	api.meshResponseStatus = []int{http.StatusBadRequest}
+	api.mu.Unlock()
+	handled, err = apply(10, append(slices.Clone(networks), badLocal), nil)
+	require.Error(t, err, "the ordinary replacement is still refused")
+	require.True(t, handled)
+	require.False(t, kernel.meshForwarding.mayBeActive)
+	require.False(t, kernel.meshForwarding.unsettled)
+	require.Len(t, api.mesh, 4)
+	require.Equal(t, api.mesh[1]["networks"], api.mesh[3]["networks"])
+	wire, err := json.Marshal(api.mesh[3]["legacy_forwarding"])
+	require.NoError(t, err)
+	require.JSONEq(t, "{\"version\":1,\"pairs\":[]}", string(wire))
+}
+
+func TestLiveForwardingFailedRecoveryFencesKernelGeneration(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the managed forwarding applier is Linux only")
+	}
+	for _, status := range []int{http.StatusInternalServerError, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			api, server := newFakeAPI(t)
+			api.features = []string{meshFeature, meshNativeKeysFeature, legacyforwarding.Feature}
+			kernel := externalCore(t, server)
+			kernel.meshKernelEpoch = 1
+			kernel.exited = make(chan struct{})
+			ctx := context.Background()
+			section, networks := forwardingRequestFixture(t)
+			apply := func(revision uint64, section json.RawMessage) (bool, error) {
+				kernel.mu.Lock()
+				defer kernel.mu.Unlock()
+				delivery := meshForwardingDelivery{
+					live: ctx, snapshot: forwardingSnapshot(t, 8, revision, networks, section, false).snapshot,
+					control: 8, negotiated: true,
+				}
+				return kernel.applyMeshForwardingLocked(ctx, networks, nil, vCore.MeshForwardingReplace, delivery)
+			}
+
+			handled, err := apply(9, section)
+			require.NoError(t, err)
+			require.True(t, handled)
+			api.mu.Lock()
+			api.meshResponseStatus = []int{http.StatusBadRequest, status}
+			api.mu.Unlock()
+			handled, err = apply(10, nil)
+			require.Error(t, err)
+			require.True(t, handled)
+			require.Len(t, api.mesh, 3)
+			require.True(t, kernel.meshForwarding.mayBeActive)
+			require.True(t, kernel.meshForwarding.unsettled)
+			require.Equal(t, uint64(9), kernel.meshForwarding.last.revision)
+
+			handled, err = apply(11, nil)
+			require.True(t, handled)
+			require.ErrorContains(t, err, "unsettled")
+			require.Error(t, kernel.ApplyMesh(networks))
+			require.Len(t, api.mesh, 3, "failed withdrawal cannot permit another PUT")
+		})
+	}
+}
+
+func TestAssembleLegacyForwardingKeepsManagedGatewayRows(t *testing.T) {
+	raw, err := os.ReadFile("../../contracts/agent/v1/r30-managed-gateways-v1.json")
+	require.NoError(t, err)
+	var fixture struct {
+		Vectors []struct {
+			Name    string
+			Request struct {
+				Networks []struct {
+					Network struct {
+						NativeKeys json.RawMessage `json:"native_keys"`
+					}
+				}
+				Section json.RawMessage `json:"legacy_forwarding"`
+			}
+		}
+	}
+	require.NoError(t, json.Unmarshal(raw, &fixture))
+	require.Len(t, fixture.Vectors, 6)
+
+	current := meshForwardingSession{control: 3, kernel: 7}
+	for _, vector := range fixture.Vectors {
+		t.Run(vector.Name, func(t *testing.T) {
+			_, networks := forwardingRequestFixture(t)
+			networks[0].NativeKeys = vector.Request.Networks[0].Network.NativeKeys
+			accepted := forwardingSnapshot(t, current.control, 9, networks, vector.Request.Section, false)
+			request, err := assembleMeshForwardingRequest(current, forwardingCapabilities(current), accepted,
+				meshForwardingRevision{}, 11, networks, meshSections{nativeKeys: true}, nil, false)
+			require.NoError(t, err)
+
+			type section struct {
+				Pairs []struct {
+					Digest   string
+					Gateways []map[string]string `json:"managed_gateways"`
+				}
+			}
+			var want section
+			var got struct {
+				Section section `json:"legacy_forwarding"`
+			}
+			require.NoError(t, json.Unmarshal(vector.Request.Section, &want))
+			require.NoError(t, json.Unmarshal(request.body, &got))
+			require.Len(t, got.Section.Pairs, 1)
+			require.Equal(t, want.Pairs[0].Digest, got.Section.Pairs[0].Digest)
+			require.ElementsMatch(t, want.Pairs[0].Gateways, got.Section.Pairs[0].Gateways)
 		})
 	}
 }

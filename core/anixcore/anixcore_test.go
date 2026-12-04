@@ -16,15 +16,16 @@ import (
 
 // fakeAPI records management API calls and answers like anixcore.
 type fakeAPI struct {
-	mu       sync.Mutex
-	inbounds map[string]map[string]any
-	users    map[string]map[string]apiUser
-	calls    []string
-	egress   []map[string]any
-	network  []map[string]any
-	rules    []rulesConfig
-	qos      []string
-	mesh     []map[string]any
+	mu                 sync.Mutex
+	inbounds           map[string]map[string]any
+	users              map[string]map[string]apiUser
+	calls              []string
+	egress             []map[string]any
+	network            []map[string]any
+	rules              []rulesConfig
+	qos                []string
+	mesh               []map[string]any
+	meshResponseStatus []int
 	// meshInstance and meshRequests are what GET /v1/mesh answers beside
 	// the networks; meshDone the region requests deleted.
 	meshInstance string
@@ -94,6 +95,12 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		var mesh map[string]any
 		_ = json.Unmarshal(body, &mesh)
 		f.mesh = append(f.mesh, mesh)
+		if len(f.meshResponseStatus) > 0 {
+			status := f.meshResponseStatus[0]
+			f.meshResponseStatus = f.meshResponseStatus[1:]
+			reply(status, map[string]any{"error": "synthetic forwarding response"})
+			return
+		}
 		reply(200, map[string]any{"networks": []any{}})
 	case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/v1/mesh/region_requests/"):
 		f.meshDone = append(f.meshDone, segments[len(segments)-1])

@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/AnixOps/anix-agent/v5/api/panel"
+	vCore "github.com/AnixOps/anix-agent/v5/core"
 	"github.com/AnixOps/anix-agent/v5/internal/legacyforwarding"
 )
 
@@ -82,4 +83,46 @@ func TestLegacyForwardingCandidateDoesNotChangeMeshApply(t *testing.T) {
 	restored := &fakeMesh{supported: true}
 	require.NoError(t, testMeshComponent(t, restored, nil).apply(meshSnapshot(makeMember(networks, invalid))))
 	require.Equal(t, [][]panel.MeshNetwork{networks}, restored.applied)
+}
+
+type compoundForwardingMesh struct {
+	*fakeMesh
+	modes   []vCore.MeshForwardingMode
+	handled bool
+	err     error
+}
+
+func (f *compoundForwardingMesh) ApplyMeshForwarding(_ context.Context, _ []panel.MeshNetwork, _ json.RawMessage, mode vCore.MeshForwardingMode) (bool, error) {
+	f.modes = append(f.modes, mode)
+	return f.handled, f.err
+}
+
+func TestMeshRoutesReplacementEqualityAndHoldToCompoundApplier(t *testing.T) {
+	if meshPlatform != "linux" {
+		t.Skip("compound forwarding is Linux only")
+	}
+	ordinary := &fakeMesh{supported: true}
+	kernel := &compoundForwardingMesh{fakeMesh: ordinary}
+	component := testMeshComponent(t, ordinary, nil)
+	component.core = kernel
+
+	networks := legacyForwardingNetworks(false)
+	member, err := json.Marshal(map[string]any{"networks": networks})
+	require.NoError(t, err)
+	snapshot := meshSnapshot(",\"mesh\":" + string(member))
+
+	require.NoError(t, component.applySnapshot(snapshot, true))
+	require.Equal(t, []vCore.MeshForwardingMode{vCore.MeshForwardingReplace}, kernel.modes)
+	require.Equal(t, [][]panel.MeshNetwork{networks}, ordinary.applied)
+
+	kernel.handled = true
+	require.NoError(t, component.applySnapshot(snapshot, true))
+	require.Equal(t, vCore.MeshForwardingUnchanged, kernel.modes[1])
+	require.Len(t, ordinary.applied, 1)
+
+	kernel.err = errors.New("withdrawal unconfirmed")
+	held := meshSnapshot(",\"mesh\":{\"hold\":true,\"networks\":[]}")
+	require.ErrorIs(t, component.applySnapshot(held, true), kernel.err)
+	require.Equal(t, vCore.MeshForwardingHold, kernel.modes[2])
+	require.Len(t, ordinary.applied, 1, "an uncertain shutdown cannot trigger an ordinary PUT")
 }

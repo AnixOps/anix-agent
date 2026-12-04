@@ -133,6 +133,11 @@ type Core struct {
 	// meshRegion is the region of the last SetMeshRegion, sent with mesh
 	// to a kernel that takes it.
 	meshRegion json.RawMessage
+	// A supervised launch supplies a new local identity even if its mesh
+	// instance ID is persisted by the kernel.
+	meshKernelEpoch uint64
+	meshApplied     *meshPutInputs
+	meshForwarding  meshForwardingState
 
 	process *exec.Cmd
 	stop    chan struct{}
@@ -286,6 +291,9 @@ func (c *Core) launch() error {
 	exited := make(chan struct{})
 	c.mu.Lock()
 	c.client = newClient(address, token)
+	c.meshKernelEpoch++
+	c.meshApplied = nil
+	c.meshForwarding = meshForwardingState{}
 	c.process = process
 	c.exited = exited
 	c.mu.Unlock()
