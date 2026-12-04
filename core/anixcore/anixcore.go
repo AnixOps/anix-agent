@@ -243,6 +243,16 @@ func (c *Core) launch() error {
 		"management":            map[string]any{"listen": address, "token": token},
 		"allow_private_targets": c.config.AllowPrivateTargets,
 	}
+	// Keep false distinct from omission, including on supervised restart.
+	if v := c.config.MeshRegions; v != nil {
+		config["mesh_regions"] = *v
+	}
+	if v := c.config.MeshHostGroups; v != nil {
+		config["mesh_host_groups"] = *v
+	}
+	if v := c.config.MeshBackbone; v != nil {
+		config["mesh_backbone"] = *v
+	}
 	legacyForwarding := c.config.MeshLegacyForwarding && runtime.GOOS == "linux" &&
 		meshLegacyForwardingConfigSupported(c.config.BinaryPath)
 	if legacyForwarding {
