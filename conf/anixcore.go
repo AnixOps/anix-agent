@@ -18,6 +18,11 @@ type AnixcoreConfig struct {
 	ApiToken   string `json:"ApiToken"`
 	// AllowPrivateTargets lets clients reach loopback and private addresses.
 	AllowPrivateTargets bool `json:"AllowPrivateTargets"`
+	// Optional local startup overrides for the managed child. A missing setting
+	// leaves the corresponding kernel default alone.
+	MeshRegions    *bool `json:"MeshRegions,omitempty"`
+	MeshHostGroups *bool `json:"MeshHostGroups,omitempty"`
+	MeshBackbone   *bool `json:"MeshBackbone,omitempty"`
 	// MeshLegacyForwarding enables legacy mesh forwarding on a compatible
 	// Linux kernel started by Agent. The default is off.
 	MeshLegacyForwarding bool `json:"MeshLegacyForwarding"`

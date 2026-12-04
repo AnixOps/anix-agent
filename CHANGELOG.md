@@ -4,6 +4,9 @@
 
 ### Added
 
+- Mesh: local `anixcore` entries can preserve explicit regions, host-groups and
+  backbone startup choices across child restarts; unset options stay absent.
+
 - Mesh: pass expiring `address_allocations` from Control to a kernel that
   advertises `mesh_address_allocations`, for explicitly managed networks.
 - Mesh: enable legacy forwarding through the local `MeshLegacyForwarding`

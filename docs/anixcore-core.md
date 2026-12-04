@@ -35,6 +35,11 @@ anixcore 是外部程序，节点上没有安装时不应影响其他内核。
 - 默认由 Agent 启动 `anixcore run -c <RuntimeDir>/anixcore.json`：管理 API 只监听
   `127.0.0.1` 的随机端口，令牌每次启动随机生成。进程意外退出后按
   `RestartDelaySeconds` 重启，并重新下发全部节点和用户。
+- 本机 `Cores` 中的 `Type: anixcore` 项可分别设置布尔值 `MeshRegions`（区域）、
+  `MeshHostGroups`（宿主组）和 `MeshBackbone`（骨干）。省略某项时遵从子进程版本的默认值；
+  显式 `false` 或 `true` 时，每次启动、重启都把该值原样交给子进程。例如只设 `"MeshHostGroups": false`
+  不会改变另外两项。请确认子进程认识显式设置的字段；不支持的旧版本可能拒绝启动，不要静默丢弃关闭指令。
+  这些是本机启动选项，不接受面板下发，不控制路径、外部桥接或旧网转发；外部独立运行的内核须在其自身配置中设置。
 - 同时设置 `ApiAddress` 和 `ApiToken` 时不启动进程，直接连接已在运行的 anixcore
   （例如由 systemd 管理）。
 - `"AnxLine": true` 表示 `BinaryPath` 是 anx-node（anx 仓库的入口节点程序，配置与
