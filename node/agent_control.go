@@ -223,7 +223,7 @@ func agentControlDataPlane(apiConfig *conf.ApiConfig, nodeID int, target string,
 		// The stream carries the mesh status; the networks ride in
 		// config.v1.
 		config.Mesh = dataPlane.mesh
-		if forwarding, ok := dataPlane.mesh.core.(vCore.MeshForwardingApplier); ok {
+		if forwarding, ok := dataPlane.mesh.core.(vCore.MeshForwardingAdvertiser); ok {
 			config.MeshForwardingSupported = forwarding.MeshForwardingSupported
 		}
 	}

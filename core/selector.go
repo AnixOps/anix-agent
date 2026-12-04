@@ -333,7 +333,7 @@ func (s *Selector) SetMeshRegion(region json.RawMessage) {
 
 func (s *Selector) MeshForwardingSupported() bool {
 	selected, _ := first[MeshApplier](s)
-	applier, ok := selected.(MeshForwardingApplier)
+	applier, ok := selected.(MeshForwardingAdvertiser)
 	return ok && applier.MeshForwardingSupported()
 }
 
