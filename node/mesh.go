@@ -16,6 +16,7 @@ import (
 	"github.com/AnixOps/anix-agent/v5/api/panel"
 	"github.com/AnixOps/anix-agent/v5/common/layout"
 	vCore "github.com/AnixOps/anix-agent/v5/core"
+	"github.com/AnixOps/anix-agent/v5/internal/legacyforwarding"
 	"github.com/AnixOps/anix-agent/v5/mesh"
 	agentv1pb "github.com/AnixOps/anix-control/sdk/api/agent/v1"
 	log "github.com/sirupsen/logrus"
@@ -259,10 +260,10 @@ func (c *meshComponent) applySnapshot(snapshot *agentv1pb.ConfigSnapshot, fromCo
 		c.logger().Info("The panel's hold on the mesh networks ended")
 		c.signal()
 	}
-	var candidate *legacyForwardingPlan
+	var candidate *legacyforwarding.Plan
 	if checkForwarding && member != nil {
 		var candidateErr error
-		candidate, candidateErr = parseLegacyForwarding(snapshot.GetConfigJson(), member.Networks)
+		candidate, candidateErr = legacyforwarding.Parse(snapshot.GetConfigJson(), member.Networks)
 		if candidateErr != nil {
 			c.logger().WithError(candidateErr).Warn("Ignored invalid legacy forwarding candidate")
 		}
@@ -285,7 +286,7 @@ var errTakeoverPending = errors.New("the existing mesh program still runs; take 
 // run gives the kernel the networks, unless the kernel has no mesh or the
 // existing program the member names still runs. A kernel that does not
 // take native_keys gets no managed network: it would admit any node.
-func (c *meshComponent) run(member *panel.Mesh, candidate *legacyForwardingPlan) error {
+func (c *meshComponent) run(member *panel.Mesh, candidate *legacyforwarding.Plan) error {
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
 	var networks []panel.MeshNetwork
@@ -378,7 +379,7 @@ func (c *meshComponent) run(member *panel.Mesh, candidate *legacyForwardingPlan)
 	// Validate against what this invocation actually submitted and accepted.
 	// The staged contract does not send, retain, or report forwarding grants.
 	if err == nil && member != nil && candidate != nil && meshPlatform == "linux" && c.core.MeshNativeKeysSupported() {
-		if err := candidate.bind(member.Networks, networks); err != nil {
+		if err := candidate.Bind(member.Networks, networks); err != nil {
 			c.logger().WithError(err).Warn("Ignored legacy forwarding candidate without matching Control networks")
 		}
 	}

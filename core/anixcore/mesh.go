@@ -57,6 +57,7 @@ const (
 
 // meshTagPrefix starts the kernel tag of a mesh network.
 const meshTagPrefix = "mesh-"
+const meshConfigPath = "/v1/mesh"
 
 var _ vCore.MeshApplier = (*Core)(nil)
 
@@ -164,23 +165,27 @@ func (c *Core) ApplyMesh(networks []panel.MeshNetwork) error {
 func (c *Core) putMesh() error {
 	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 	defer cancel()
-	body := meshBody(c.mesh, meshSections{
+	body := meshPutBody(c.mesh, meshSections{
 		dns: c.client.meshDNS.Load(), dnsResolver: c.client.meshResolverAddress.Load(),
 		hostGroups: c.client.meshHostGroups.Load(), externalBridge: c.client.meshExternalBridge.Load(),
 		nativeKeys: c.client.meshNativeKeys.Load(), paths: c.client.meshPaths.Load(),
 		regionRequest:      c.client.meshRegionRequestState.Load(),
 		regionInfo:         c.client.meshRegionInfo.Load(),
 		addressAllocations: c.client.meshAddressAllocations.Load(),
-	})
-	// region goes only to a kernel that lists meshRegionProbeFeature: any
-	// other kernel refuses the whole body for it.
-	if c.client.meshRegionProbe.Load() && present(c.meshRegion) {
-		body["region"] = c.meshRegion
-	}
-	if err := c.client.do(ctx, http.MethodPut, "/v1/mesh", body, nil); err != nil {
+	}, c.meshRegion, c.client.meshRegionProbe.Load())
+	if err := c.client.do(ctx, http.MethodPut, meshConfigPath, body, nil); err != nil {
 		return fmt.Errorf("anixcore mesh: %w", err)
 	}
 	return nil
+}
+
+func meshPutBody(networks []panel.MeshNetwork, take meshSections, region json.RawMessage, takeRegion bool) map[string]any {
+	body := meshBody(networks, take)
+	// An older kernel refuses the whole body with an unsupported region.
+	if takeRegion && present(region) {
+		body["region"] = region
+	}
+	return body
 }
 
 // replayMesh gives a fresh anixcore the networks; c.mu is held.

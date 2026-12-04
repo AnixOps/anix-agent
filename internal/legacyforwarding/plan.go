@@ -1,10 +1,11 @@
-package node
+package legacyforwarding
 
 import (
 	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -32,7 +33,16 @@ const (
 	legacyForwardingHostGroup = "host_group_supernet"
 )
 
-type legacyForwardingPlan struct {
+// Feature permits a v1 plan only when negotiated with Control and supported
+// by the currently selected kernel.
+const Feature = "mesh_legacy_forwarding_v1"
+
+// Plan is a strictly decoded, unbound candidate from a Control configuration.
+type Plan struct {
+	pairs []legacyForwardingPair
+}
+
+type legacyForwardingSection struct {
 	Version int                    `json:"version"`
 	Pairs   []legacyForwardingPair `json:"pairs"`
 }
@@ -66,10 +76,10 @@ var legacyForwardingIntranet = []netip.Prefix{
 	netip.MustParsePrefix("fc00::/7"),
 }
 
-// parseLegacyForwarding is for the authenticated Control snapshot path. It
+// Parse is for the authenticated Control snapshot path. It
 // reads only the optional member, independently of ordinary mesh membership.
 // A decoded candidate never grants forwarding.
-func parseLegacyForwarding(document []byte, original []panel.MeshNetwork) (*legacyForwardingPlan, error) {
+func Parse(document []byte, original []panel.MeshNetwork) (*Plan, error) {
 	var config struct {
 		Mesh struct {
 			LegacyForwarding jsontext.Value `json:"legacy_forwarding"`
@@ -90,11 +100,11 @@ func parseLegacyForwarding(document []byte, original []panel.MeshNetwork) (*lega
 	if !jsontext.Value(document).IsValid() {
 		return nil, errors.New("ambiguous or invalid mesh configuration")
 	}
-	var plan legacyForwardingPlan
-	if err := jsonv2.Unmarshal(raw, &plan, jsonv2.RejectUnknownMembers(true)); err != nil || plan.Version != legacyForwardingVersion || plan.Pairs == nil {
+	var section legacyForwardingSection
+	if err := jsonv2.Unmarshal(raw, &section, jsonv2.RejectUnknownMembers(true)); err != nil || section.Version != legacyForwardingVersion || section.Pairs == nil {
 		return nil, errors.New("invalid legacy forwarding v1 section")
 	}
-	if len(plan.Pairs) == 0 {
+	if len(section.Pairs) == 0 {
 		return nil, nil
 	}
 	// The ordinary decoder permits legacy case-insensitive field matching.
@@ -107,24 +117,25 @@ func parseLegacyForwarding(document []byte, original []panel.MeshNetwork) (*lega
 	if err := jsonv2.Unmarshal(document, &source); err != nil || !reflect.DeepEqual(source.Mesh.Networks, original) {
 		return nil, errors.New("ambiguous legacy forwarding network source")
 	}
+	plan := Plan{pairs: section.Pairs}
 	if err := plan.validate(); err != nil {
 		return nil, err
 	}
 	return &plan, nil
 }
 
-func (plan *legacyForwardingPlan) validate() error {
+func (plan *Plan) validate() error {
 	rows := 0
-	for _, pair := range plan.Pairs {
+	for _, pair := range plan.pairs {
 		rows += len(pair.ToManaged) + len(pair.ToLegacy)
 	}
-	if len(plan.Pairs) > maxLegacyForwardingPairs || rows > maxLegacyForwardingRows {
+	if len(plan.pairs) > maxLegacyForwardingPairs || rows > maxLegacyForwardingRows {
 		return errors.New("legacy forwarding exceeds pair or prefix limits")
 	}
 	bridges, legacyIDs, legacyTags := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	managedIDs, managedTags := map[string]string{}, map[string]string{}
 	var oldPrefixes, managedPrefixes []netip.Prefix
-	for _, pair := range plan.Pairs {
+	for _, pair := range plan.pairs {
 		if !validLegacyForwardingID(pair.BridgeID, "bridge-") || !validLegacyForwardingID(pair.Managed.ID, "region-") ||
 			!validLegacyForwardingID(pair.Legacy.ID, "legacy-") || !legacyForwardingTag.MatchString(pair.Managed.Tag) ||
 			!legacyForwardingTag.MatchString(pair.Legacy.Tag) || pair.Managed.Tag == pair.Legacy.Tag ||
@@ -200,18 +211,14 @@ func legacyForwardingOverlap(prefixes []netip.Prefix, prefix netip.Prefix) bool 
 
 func legacyForwardingDigest(pair legacyForwardingPair) string {
 	var record strings.Builder
-	_, _ = record.WriteString("mesh_legacy_forwarding_v1\npair\t" + strings.Join([]string{
+	_, _ = record.WriteString(Feature + "\npair\t" + strings.Join([]string{
 		pair.BridgeID, pair.Managed.ID, pair.Managed.Tag, pair.Legacy.ID, pair.Legacy.Tag,
 	}, "\t") + "\n")
 	for _, direction := range []struct {
 		name string
 		rows []legacyForwardingPrefix
 	}{{"to_managed", pair.ToManaged}, {"to_legacy", pair.ToLegacy}} {
-		ordered := slices.Clone(direction.rows)
-		slices.SortFunc(ordered, func(a, b legacyForwardingPrefix) int {
-			return cmp.Or(cmp.Compare(a.Class, b.Class), cmp.Compare(a.CIDR, b.CIDR))
-		})
-		for _, row := range ordered {
+		for _, row := range sortedPrefixes(direction.rows) {
 			_, _ = record.WriteString(direction.name + "\t" + row.Class + "\t" + row.CIDR + "\n")
 		}
 	}
@@ -219,11 +226,47 @@ func legacyForwardingDigest(pair legacyForwardingPair) string {
 	return hex.EncodeToString(digest[:])
 }
 
-// bind checks that the authorized network items were both supplied by
+func sortedPrefixes(rows []legacyForwardingPrefix) []legacyForwardingPrefix {
+	ordered := slices.Clone(rows)
+	slices.SortFunc(ordered, func(a, b legacyForwardingPrefix) int {
+		return cmp.Or(cmp.Compare(a.Class, b.Class), cmp.Compare(a.CIDR, b.CIDR))
+	})
+	return ordered
+}
+
+// CanonicalSection returns the v1 replacement section. A nil plan returns an
+// explicit revocation. A caller must bind a nonempty plan to final networks
+// before including it in a request.
+func (plan *Plan) CanonicalSection() (json.RawMessage, error) {
+	pairs := []legacyForwardingPair{}
+	if plan != nil {
+		pairs = slices.Clone(plan.pairs)
+		for i := range pairs {
+			pairs[i].ToManaged = sortedPrefixes(pairs[i].ToManaged)
+			pairs[i].ToLegacy = sortedPrefixes(pairs[i].ToLegacy)
+		}
+		slices.SortFunc(pairs, func(a, b legacyForwardingPair) int {
+			return cmp.Or(
+				compareCanonicalIDs(a.Managed.ID, b.Managed.ID),
+				compareCanonicalIDs(a.Legacy.ID, b.Legacy.ID),
+				compareCanonicalIDs(a.BridgeID, b.BridgeID),
+			)
+		})
+	}
+	return json.Marshal(legacyForwardingSection{Version: legacyForwardingVersion, Pairs: pairs})
+}
+
+// Both IDs have the same type prefix and validated canonical positive
+// decimals, so length then text gives unsigned numeric order.
+func compareCanonicalIDs(a, b string) int {
+	return cmp.Or(cmp.Compare(len(a), len(b)), cmp.Compare(a, b))
+}
+
+// Bind checks that the authorized network items were both supplied by
 // Control and survived local merging, holds, and any fallback unchanged.
 // It does not establish that the kernel can forward either prefix.
-func (plan *legacyForwardingPlan) bind(original, submitted []panel.MeshNetwork) error {
-	for _, pair := range plan.Pairs {
+func (plan *Plan) Bind(original, submitted []panel.MeshNetwork) error {
+	for _, pair := range plan.pairs {
 		managed, ok := legacyForwardingNetwork(pair.Managed.Tag, original, submitted)
 		if !ok || managed.Kind != panel.MeshKindManaged || !managed.SecureMode || !forwardingNativeKeys(managed.NativeKeys) {
 			return errors.New("legacy forwarding requires an explicit secure managed Control network")
