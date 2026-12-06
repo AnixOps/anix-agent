@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -439,4 +440,36 @@ func TestNetworkComponentWithACoreKeepsItsBehaviour(t *testing.T) {
 	require.Len(t, core.applied, 1)
 	assert.Empty(t, core.applied[0].GetKernelForwards())
 	assert.NotEmpty(t, core.applied[0].GetIngresses())
+}
+
+// A NetworkOnly node (no cores at all, no nftables probing needed) has a
+// data plane with no controllers and the kernel-less network component: a
+// snapshot with a plan applies the kernel forwards through nft and nothing
+// else, without errors for the parts only a core runs.
+func TestNetworkOnlyNodeAppliesKernelForwards(t *testing.T) {
+	plane := newNetworkOnlyDataPlane(5, nil)
+	require.NotNil(t, plane.network)
+	assert.Empty(t, plane.controllers)
+	assert.Equal(t, "proxy-5", plane.network.device)
+	assert.Equal(t, "none", vCore.NewNone().Type())
+
+	var scripts []string
+	proc := t.TempDir()
+	require.NoError(t, os.MkdirAll(proc+"/net/ipv4", 0o755))
+	plane.network.kernel = &kernelfwd.Manager{Proc: proc, NFT: func(stdin string, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "-f -" {
+			scripts = append(scripts, stdin)
+		}
+		return nil, nil
+	}}
+	defer plane.network.close()
+
+	plan := kernelForwardPlan(true)
+	plan.DeviceRef = "proxy-5"
+	network.Stamp(plan, network.Generation{})
+	require.NoError(t, plane.ApplyConfig(context.Background(), networkSnapshot(t, plan)))
+	require.Len(t, scripts, 1)
+	assert.Contains(t, scripts[0], "dnat ip to 192.0.2.10:22222")
+	status := unsupportedParts(plan)
+	require.NotNil(t, status)
 }

@@ -139,10 +139,7 @@ func newNetworkComponent(nodeID int, core vCore.Core) *networkComponent {
 		if !nftablesAvailable() {
 			return nil
 		}
-		return &networkComponent{
-			device: device, caps: &networkv1.DeviceCapabilities{DeviceRef: device}, kernel: &kernelfwd.Manager{},
-			wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
-		}
+		return newKernelOnlyComponent(device)
 	}
 	kinds := make([]*networkv1.KindSupport, 0, len(applier.NetworkKinds()))
 	for _, kind := range applier.NetworkKinds() {
@@ -167,6 +164,14 @@ func newNetworkComponent(nodeID int, core vCore.Core) *networkComponent {
 	}
 	return &networkComponent{
 		device: device, applier: applier, caps: caps, routes: routes, servers: servers, kernel: &kernelfwd.Manager{},
+		wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
+	}
+}
+
+// newKernelOnlyComponent answers the component of a device without a core.
+func newKernelOnlyComponent(device string) *networkComponent {
+	return &networkComponent{
+		device: device, caps: &networkv1.DeviceCapabilities{DeviceRef: device}, kernel: &kernelfwd.Manager{},
 		wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
 	}
 }
