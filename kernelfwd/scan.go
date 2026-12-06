@@ -50,9 +50,19 @@ func (m *Manager) ScanForeignDNAT() ([]ForeignDNAT, error) {
 // `dport` equal to a port or a set of ports), optionally a counter, and
 // then a dnat statement to one address. Any other expression (a match on
 // ip saddr or daddr, iifname, fib, ct, mark, a `!=` or a range, a map, a
-// jump or verdict, a statement after the dnat) skips the whole rule; so
-// does a rule of a regular chain or of any other hook. A document that is
-// not nft's answers nothing.
+// set reference, a jump, goto or verdict, a statement after the dnat) skips
+// the whole rule; so does a rule of a regular chain or of any other hook.
+//
+// The whitelist also holds for the chain as a whole: a rule is read in the
+// context of the rules before it (an `iifname != eth0 accept`, an
+// `ip saddr != X return` or an `ip saddr 1.2.3.4 drop` ahead of a plain
+// dnat narrows who reaches that dnat). Adopting the dnat alone would drop
+// those conditions and, at priority -101, forward for everyone. So when ANY
+// rule of a prerouting nat base chain is outside the whitelist, nothing is
+// answered from that chain; the same for a chain whose policy is not
+// accept. Rules of other chains are not affected. ip6 rules are read the
+// same way as ip ones (family ip6 or inet, an ip6 address target).
+// A document that is not nft's answers nothing.
 func ParseForeignDNAT(data []byte) []ForeignDNAT {
 	var listed struct {
 		Nftables []struct {
@@ -62,6 +72,7 @@ func ParseForeignDNAT(data []byte) []ForeignDNAT {
 				Name   string `json:"name"`
 				Type   string `json:"type"`
 				Hook   string `json:"hook"`
+				Policy string `json:"policy"`
 			} `json:"chain"`
 			Rule *struct {
 				Family string            `json:"family"`
@@ -74,29 +85,56 @@ func ParseForeignDNAT(data []byte) []ForeignDNAT {
 	if json.Unmarshal(data, &listed) != nil {
 		return nil
 	}
-	prerouting := map[[3]string]bool{}
+	type chainKey [3]string
+	prerouting := map[chainKey]bool{}
 	for _, item := range listed.Nftables {
-		if c := item.Chain; c != nil && c.Type == "nat" && c.Hook == "prerouting" {
-			prerouting[[3]string{c.Family, c.Table, c.Name}] = true
+		if c := item.Chain; c != nil && c.Type == "nat" && c.Hook == "prerouting" && (c.Policy == "" || c.Policy == "accept") {
+			prerouting[chainKey{c.Family, c.Table, c.Name}] = true
 		}
 	}
-	var out []ForeignDNAT
+	// Read every rule of the chains first; a chain with one rule outside the
+	// whitelist is dirty and answers nothing.
+	dirty := map[chainKey]bool{}
+	found := map[chainKey][]ForeignDNAT{}
+	var order []chainKey
 	for _, item := range listed.Nftables {
 		rule := item.Rule
-		if rule == nil || rule.Table == Table || !prerouting[[3]string{rule.Family, rule.Table, rule.Chain}] {
+		if rule == nil {
 			continue
 		}
-		if len(rule.Family) > maxForeignDNATText || len(rule.Table) > maxForeignDNATText {
+		key := chainKey{rule.Family, rule.Table, rule.Chain}
+		if rule.Table == Table || !prerouting[key] || dirty[key] {
 			continue
 		}
-		for _, found := range parseDNATRule(rule.Family, rule.Table, rule.Expr) {
-			if len(found.ToAddr) > maxForeignDNATText {
-				continue
+		var rules []ForeignDNAT
+		if len(rule.Family) <= maxForeignDNATText && len(rule.Table) <= maxForeignDNATText {
+			rules = parseDNATRule(rule.Family, rule.Table, rule.Expr)
+		}
+		for _, f := range rules {
+			if len(f.ToAddr) > maxForeignDNATText {
+				rules = nil
+				break
 			}
+		}
+		if len(rules) == 0 {
+			dirty[key] = true
+			continue
+		}
+		if _, seen := found[key]; !seen {
+			order = append(order, key)
+		}
+		found[key] = append(found[key], rules...)
+	}
+	var out []ForeignDNAT
+	for _, key := range order {
+		if dirty[key] {
+			continue
+		}
+		for _, f := range found[key] {
 			if len(out) >= MaxForeignDNAT {
 				return out
 			}
-			out = append(out, found)
+			out = append(out, f)
 		}
 	}
 	return out

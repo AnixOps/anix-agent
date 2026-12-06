@@ -167,8 +167,9 @@ func newNetworkComponent(nodeID int, core vCore.Core) *networkComponent {
 	}
 	return &networkComponent{
 		device: device, applier: applier, caps: caps, routes: routes, servers: servers, kernel: &kernelfwd.Manager{},
-		firewall: newHostFirewallReader(caps.GetKernelForwards()),
-		wake:     make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
+		// Only a kernel-less node reports the host firewall; a node with a
+		// core does not scan the ruleset.
+		wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
 	}
 }
 

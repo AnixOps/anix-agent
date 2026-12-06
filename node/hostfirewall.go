@@ -32,8 +32,9 @@ type hostFirewallReader struct {
 	last    *networkv1.HostFirewall
 }
 
-// newHostFirewallReader answers the reader of a host that has nftables, nil
-// for one that has not.
+// newHostFirewallReader answers the reader of a kernel-less (NetworkOnly)
+// host that has nftables, nil for one that has not. A node with a core
+// gets none: it is not scanned and reports no host firewall.
 func newHostFirewallReader(available bool) *hostFirewallReader {
 	if !available {
 		return nil
@@ -45,6 +46,9 @@ func newHostFirewallReader(available bool) *hostFirewallReader {
 // read or the facts do not pass network.CheckHostFirewall: the status is
 // then sent without them.
 func (r *hostFirewallReader) read(kernel *kernelfwd.Manager) *networkv1.HostFirewall {
+	// The cloud probe may take a second: it runs before the lock is taken,
+	// once, so that no other reader waits on the mutex for it.
+	r.cloudOnce.Do(func() { r.provider = r.cloud() })
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.now()
@@ -79,7 +83,6 @@ func (r *hostFirewallReader) read(kernel *kernelfwd.Manager) *networkv1.HostFire
 	if restored, _ := kernel.LastRestored(); !restored.IsZero() {
 		firewall.TableRestoredAtUnixMs = restored.UnixMilli()
 	}
-	r.cloudOnce.Do(func() { r.provider = r.cloud() })
 	if network.KnownCloudProvider(r.provider) {
 		firewall.CloudProvider = r.provider
 	}

@@ -21,6 +21,9 @@ flushes the ruleset and never edits `/etc/nftables.conf` or other tables.
   well as the original port, so only connections our rules rewrote are
   masqueraded and counted. A connection another table DNAT'd on the same port
   keeps its client address and is not counted.
+  The bits `0x41580000` of the conntrack mark are reserved for the Agent:
+  other tooling (firewalls, policy routing, other tables) must not set them,
+  or its connections would be masqueraded and counted as ours.
 - Postrouting: masquerade for `ct status dnat` with our mark, per forwarded
   port.
 - Forward chain: per-forward byte counters (same mark and port match), kept
@@ -94,7 +97,14 @@ to the panel" below):
   exactly an l4 protocol match, a destination port match (`==`, a port or a
   set of ports), an optional counter and a `dnat` to an address are read; a
   rule with any other expression (ip saddr/daddr, iifname, fib, ct, mark,
-  `!=`, ranges, maps, jumps) is skipped whole).
+  `!=`, ranges, maps, set references, jumps, goto) is skipped whole).
+  The whitelist holds per chain: rules before a dnat in the same chain
+  (`iifname != eth0 accept`, `ip saddr != X return`, `ip saddr 1.2.3.4
+  drop`) narrow who reaches it, and adopting the dnat alone would forward
+  for everyone at priority -101. So if ANY rule of a prerouting nat base
+  chain is outside the whitelist, nothing is reported from that whole chain;
+  a chain whose policy is not accept is skipped too. Other chains are read on
+  their own. ip6 / inet rules with an ip6 address are read the same way.
 - `ScanBoot()`: whether `/etc/nftables.conf` or
   `/etc/sysconfig/nftables.conf` (and the files they include, one level)
   contain `flush ruleset`, and `systemctl is-enabled nftables`.
@@ -106,8 +116,10 @@ to the panel" below):
 ## Reporting to the panel
 
 A host with nftables declares `DeviceCapabilities.kernel_forwards = true` in
-its Hello capability, with a core and in NetworkOnly mode alike. Each
-`NetworkStatus` of such a host also carries `host_firewall`:
+its Hello capability, with a core and in NetworkOnly mode alike. Only a
+NetworkOnly (kernel-less) node scans the host ruleset and carries
+`host_firewall` in its `NetworkStatus`; a normal node with a core reports it
+as absent and never runs the scan:
 
 - `foreign_dnats`: `ScanForeignDNAT()` without the Agent's `edge_nat` table,
   at most 256, a rule with a string over 255 bytes skipped;

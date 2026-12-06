@@ -123,10 +123,13 @@ func TestNetnsApplyHealAndForeignTable(t *testing.T) {
 	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
 		tcp dport 20022 dnat to 192.0.2.77:2222
+		udp dport { 5001, 5002 } counter dnat to 192.0.2.8
+	}
+	chain conditional {
+		type nat hook prerouting priority dstnat + 1; policy accept;
 		ip saddr 198.51.100.0/24 tcp dport 22 dnat to 192.0.2.5:22
 		iifname "lo" tcp dport 23 dnat to 192.0.2.5:23
 		tcp dport != 80 dnat to 192.0.2.5:80
-		udp dport { 5001, 5002 } counter dnat to 192.0.2.8
 	}
 	chain postrouting {
 		type nat hook postrouting priority srcnat; policy accept;
@@ -141,7 +144,8 @@ func TestNetnsApplyHealAndForeignTable(t *testing.T) {
 	if ours[0] != "prerouting" || theirs[0] != "prerouting" || ours[1].(float64) != -101 || theirs[1].(float64) != -100 || ours[1].(float64) >= theirs[1].(float64) {
 		t.Fatalf("our prerouting chain must run before the operator's: %v %v", ours, theirs)
 	}
-	// The real output feeds the parser: only the plain rules are read.
+	// The real output feeds the parser: only the chain made of plain rules is
+	// read; the chain with conditional rules answers nothing at all.
 	ruleset, err := m.nft("", "-j", "list", "ruleset")
 	if err != nil {
 		t.Fatal(err)

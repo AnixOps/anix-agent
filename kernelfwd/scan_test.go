@@ -33,15 +33,16 @@ const rulesetFixture = `{"nftables":[
 {"rule":{"family":"inet","table":"fw","chain":"pre","handle":5,"expr":[
  {"match":{"op":"==","left":{"payload":{"protocol":"th","field":"dport"}},"right":7000}},
  {"dnat":{"family":"ip","addr":"192.0.2.77"}}]}},
-{"rule":{"family":"ip","table":"nat","chain":"prerouting","handle":6,"expr":[
+{"rule":{"family":"ip","table":"nat","chain":"dirty","handle":6,"expr":[
  {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":{"range":[1000,2000]}}},
  {"dnat":{"addr":"192.0.2.20"}}]}},
-{"rule":{"family":"ip","table":"nat","chain":"prerouting","handle":7,"expr":[
+{"rule":{"family":"ip","table":"nat","chain":"dirty","handle":7,"expr":[
  {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":9000}},
  {"dnat":{"addr":{"map":{"key":{"numgen":{"mode":"inc","mod":2}},"data":{"set":[]}}}}}]}},
-{"rule":{"family":"ip","table":"nat","chain":"prerouting","handle":8,"expr":[
+{"rule":{"family":"ip","table":"nat","chain":"dirty","handle":8,"expr":[
  {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":9100}},
  {"redirect":{"port":3128}}]}},
+{"chain":{"family":"ip","table":"nat","name":"dirty","handle":2,"type":"nat","hook":"prerouting","prio":-90,"policy":"accept"}},
 {"chain":{"family":"inet","table":"edge_nat","name":"prerouting","handle":1,"type":"nat","hook":"prerouting","prio":-101,"policy":"accept"}},
 {"rule":{"family":"inet","table":"edge_nat","chain":"prerouting","handle":2,"expr":[
  {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":443}},
@@ -166,5 +167,102 @@ func TestParseForeignDNATSkipsRulesWithOtherConditions(t *testing.T) {
 		if len(got) != 1 || got[0].String() != "ip nat tcp dport 22 -> 192.0.2.5:22" {
 			t.Errorf("plain rule %d: %v", i, got)
 		}
+	}
+}
+
+// chainDoc builds a ruleset of one table "t" with the given prerouting nat
+// chains, each a name, a policy and its rules (expression lists).
+func chainDoc(chains map[string][]string, policies map[string]string) string {
+	var items []string
+	for name, rules := range chains {
+		policy := policies[name]
+		if policy == "" {
+			policy = "accept"
+		}
+		items = append(items, `{"chain":{"family":"ip","table":"t","name":"`+name+`","type":"nat","hook":"prerouting","prio":-100,"policy":"`+policy+`"}}`)
+		for _, r := range rules {
+			items = append(items, `{"rule":{"family":"ip","table":"t","chain":"`+name+`","expr":[`+r+`]}}`)
+		}
+	}
+	return `{"nftables":[` + strings.Join(items, ",") + `]}`
+}
+
+func plainRule(port int, to string) string {
+	return fmt.Sprintf(`{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":%d}},{"dnat":{"addr":"%s"}}`, port, to)
+}
+
+// A rule before the dnat in the same chain narrows who reaches it; the
+// dnat alone would then forward for everyone, so the chain answers nothing.
+func TestParseForeignDNATDirtyChainAnswersNothing(t *testing.T) {
+	leading := map[string]string{
+		"accept": `{"match":{"op":"!=","left":{"meta":{"key":"iifname"}},"right":"eth0"}},{"accept":null}`,
+		"return": `{"match":{"op":"!=","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"198.51.100.1"}},{"return":null}`,
+		"drop":   `{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"1.2.3.4"}},{"drop":null}`,
+		"jump":   `{"jump":{"target":"other"}}`,
+	}
+	for name, lead := range leading {
+		doc := chainDoc(map[string][]string{"pre": {lead, plainRule(22, "192.0.2.5")}}, nil)
+		if got := ParseForeignDNAT([]byte(doc)); len(got) != 0 {
+			t.Errorf("%s: a chain with a leading rule must answer nothing, got %v", name, got)
+		}
+		// The dirty rule after the plain one taints the chain as well.
+		doc = chainDoc(map[string][]string{"pre": {plainRule(22, "192.0.2.5"), lead}}, nil)
+		if got := ParseForeignDNAT([]byte(doc)); len(got) != 0 {
+			t.Errorf("%s (after): got %v", name, got)
+		}
+	}
+}
+
+func TestParseForeignDNATCleanChainAnswersAll(t *testing.T) {
+	doc := chainDoc(map[string][]string{"pre": {plainRule(22, "192.0.2.5"), plainRule(23, "192.0.2.6")}}, nil)
+	if got := ParseForeignDNAT([]byte(doc)); len(got) != 2 {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestParseForeignDNATOnlyCleanChainsAreRead(t *testing.T) {
+	doc := chainDoc(map[string][]string{
+		"clean": {plainRule(22, "192.0.2.5"), plainRule(23, "192.0.2.6")},
+		"dirty": {`{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"1.2.3.4"}},{"drop":null}`, plainRule(80, "192.0.2.7")},
+	}, nil)
+	got := ParseForeignDNAT([]byte(doc))
+	if len(got) != 2 || got[0].DPort != 22 || got[1].DPort != 23 {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestParseForeignDNATSkipsChainWithPolicyNotAccept(t *testing.T) {
+	for _, policy := range []string{"drop", "reject"} {
+		doc := chainDoc(map[string][]string{"pre": {plainRule(22, "192.0.2.5")}}, map[string]string{"pre": policy})
+		if got := ParseForeignDNAT([]byte(doc)); len(got) != 0 {
+			t.Errorf("policy %s: got %v", policy, got)
+		}
+	}
+}
+
+// goto, set references and ip6 rules: goto and set references are outside
+// the whitelist; ip6 rules are whitelist-parsed like ip ones.
+func TestParseForeignDNATGotoSetsAndIPv6(t *testing.T) {
+	negative := map[string]string{
+		"goto":          `{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":22}},{"goto":{"target":"sub"}}`,
+		"dport set ref": `{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":"@ports"}},{"dnat":{"addr":"192.0.2.5"}}`,
+		"addr set ref":  `{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":22}},{"dnat":{"addr":"@targets"}}`,
+		"saddr set ref": `{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@allowed"}},` + plainRule(22, "192.0.2.5"),
+	}
+	for name, rule := range negative {
+		doc := chainDoc(map[string][]string{"pre": {rule}}, nil)
+		if got := ParseForeignDNAT([]byte(doc)); len(got) != 0 {
+			t.Errorf("%s: got %v", name, got)
+		}
+	}
+	ip6 := `{"nftables":[{"chain":{"family":"ip6","table":"nat6","name":"pre","type":"nat","hook":"prerouting","policy":"accept"}},
+{"rule":{"family":"ip6","table":"nat6","chain":"pre","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":443}},{"dnat":{"addr":"2001:db8::9","port":8443}}]}}]}`
+	got := ParseForeignDNAT([]byte(ip6))
+	if len(got) != 1 || got[0].String() != "ip6 nat6 tcp dport 443 -> 2001:db8::9:8443" {
+		t.Fatalf("ip6 dnat: %v", got)
+	}
+	ip6Saddr := strings.Replace(ip6, `"expr":[`, `"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},"right":"2001:db8::1"}},`, 1)
+	if got := ParseForeignDNAT([]byte(ip6Saddr)); len(got) != 0 {
+		t.Fatalf("ip6 saddr rule must be skipped: %v", got)
 	}
 }

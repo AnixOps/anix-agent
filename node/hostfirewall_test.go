@@ -50,7 +50,11 @@ func TestKernelForwardsCapabilityDeclared(t *testing.T) {
 		require.NoError(t, err, name)
 		require.True(t, listed, name)
 		assert.True(t, caps.GetKernelForwards(), name)
-		assert.NotNil(t, component.firewall, name)
+		if name == "no core" {
+			assert.NotNil(t, component.firewall, name)
+		} else {
+			assert.Nil(t, component.firewall, "a node with a core is not scanned: "+name)
+		}
 	}
 	withNftables(t, false)
 	component := newNetworkComponent(1, &fakeNetworkCore{kinds: networkKinds()})
@@ -133,4 +137,21 @@ func TestHostFirewallLimits(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Empty(t, got.GetCloudProvider())
 	assert.Empty(t, got.GetBootConfigPath())
+}
+
+func TestHostFirewallNilForNodeWithCore(t *testing.T) {
+	withoutRouting(t)
+	withNftables(t, true)
+	component := newNetworkComponent(1, &fakeNetworkCore{kinds: networkKinds()})
+	require.NotNil(t, component)
+	assert.Nil(t, component.firewall)
+	scans := 0
+	component.kernel = &kernelfwd.Manager{NFT: func(string, ...string) ([]byte, error) { scans++; return nil, nil }}
+	if component.firewall != nil {
+		component.firewall.read(component.kernel)
+	}
+	assert.Zero(t, scans, "no ruleset scan on a node with a core")
+	kernelOnly := newNetworkComponent(1, struct{ vCore.Core }{})
+	require.NotNil(t, kernelOnly)
+	assert.NotNil(t, kernelOnly.firewall)
 }
