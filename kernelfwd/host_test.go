@@ -82,7 +82,11 @@ func TestDetectCloud(t *testing.T) {
 	}
 	ctx := context.Background()
 	if got := detectCloud(ctx, probes[1:], ""); got != "" {
-		t.Fatalf("no provider answers: %q", got)
+		t.Fatalf("a connection failure is no hit: %q", got)
+	}
+	missing := []cloudProbe{{id: "volcengine", url: server.URL + "/missing", anyStatus: true}}
+	if got := detectCloud(ctx, missing, ""); got != "volcengine" {
+		t.Fatalf("any HTTP answer (here 404) from a provider-only address counts: %q", got)
 	}
 	if got := detectCloud(ctx, probes, ""); got != "aliyun" {
 		t.Fatalf("a refusal from the provider's own address counts: %q", got)

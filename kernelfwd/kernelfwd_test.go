@@ -69,14 +69,18 @@ func TestApplyKeepsCountersAndDeletesTheTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	var scripts []string
+	var written []string // the scripts given to `nft -f -`
+	listed := 0          // reads of the table (the self-heal baseline)
 	m := &Manager{Proc: proc, NFT: func(stdin string, args ...string) ([]byte, error) {
 		switch strings.Join(args, " ") {
 		case "-j list counters table inet " + Table:
 			return []byte(`{"nftables":[{"metainfo":{}},{"counter":{"family":"inet","name":"u_R2","table":"edge_nat","packets":3,"bytes":700}}]}`), nil
 		case "-j list table inet " + Table:
-			// The listing Apply keeps as the baseline the table is healed to.
+			// The read Apply keeps as the baseline the table is healed to.
+			listed++
 			return []byte(`{"nftables":[{"metainfo":{}},{"table":{"family":"inet","name":"edge_nat"}}]}`), nil
 		case "-f -":
+			written = append(written, stdin)
 			scripts = append(scripts, stdin)
 		default:
 			scripts = append(scripts, strings.Join(args, " "))
@@ -90,9 +94,12 @@ func TestApplyKeepsCountersAndDeletesTheTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	if len(scripts) != 1 || !strings.Contains(scripts[0], "counter u_R2 { packets 3 bytes 700 }") ||
-		!strings.Contains(scripts[0], "dnat ip to 198.51.100.9:8443") {
-		t.Fatalf("scripts: %q", scripts)
+	if len(scripts) != 1 || len(written) != 1 || !strings.Contains(written[0], "counter u_R2 { packets 3 bytes 700 }") ||
+		!strings.Contains(written[0], "dnat ip to 198.51.100.9:8443") {
+		t.Fatalf("exactly one `nft -f -` script and no other write: scripts %q written %q", scripts, written)
+	}
+	if listed != 1 {
+		t.Fatalf("the table is read once after the write, as the self-heal baseline: %d", listed)
 	}
 	if on, _ := os.ReadFile(filepath.Join(proc, "net/ipv4/ip_forward")); string(on) != "1" {
 		t.Fatal("IPv4 forwarding is not on")

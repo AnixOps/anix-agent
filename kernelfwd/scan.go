@@ -35,15 +35,33 @@ func (m *Manager) ScanForeignDNAT() ([]ForeignDNAT, error) {
 
 // ParseForeignDNAT reads `nft -j list ruleset` output and answers the DNAT
 // rules of the tables other than the Agent's, in the order the ruleset
-// lists them, at most MaxForeignDNAT. A rule it cannot read (a range, a
-// map, a set of addresses, an unknown match) is skipped; so is a document
-// that is not nft's.
+// lists them, at most MaxForeignDNAT.
+//
+// It is a whitelist, because a rule that is taken over loses every
+// condition the parser does not carry. A rule is answered only when it sits
+// in a base chain of `type nat hook prerouting` and its expressions are
+// exactly: matches of the layer 4 protocol (`meta l4proto` equal to tcp,
+// udp or a set of them) and of the destination port (`tcp`, `udp` or `th`
+// `dport` equal to a port or a set of ports), optionally a counter, and
+// then a dnat statement to one address. Any other expression (a match on
+// ip saddr or daddr, iifname, fib, ct, mark, a `!=` or a range, a map, a
+// jump or verdict, a statement after the dnat) skips the whole rule; so
+// does a rule of a regular chain or of any other hook. A document that is
+// not nft's answers nothing.
 func ParseForeignDNAT(data []byte) []ForeignDNAT {
 	var listed struct {
 		Nftables []struct {
+			Chain *struct {
+				Family string `json:"family"`
+				Table  string `json:"table"`
+				Name   string `json:"name"`
+				Type   string `json:"type"`
+				Hook   string `json:"hook"`
+			} `json:"chain"`
 			Rule *struct {
 				Family string            `json:"family"`
 				Table  string            `json:"table"`
+				Chain  string            `json:"chain"`
 				Expr   []json.RawMessage `json:"expr"`
 			} `json:"rule"`
 		} `json:"nftables"`
@@ -51,10 +69,16 @@ func ParseForeignDNAT(data []byte) []ForeignDNAT {
 	if json.Unmarshal(data, &listed) != nil {
 		return nil
 	}
+	prerouting := map[[3]string]bool{}
+	for _, item := range listed.Nftables {
+		if c := item.Chain; c != nil && c.Type == "nat" && c.Hook == "prerouting" {
+			prerouting[[3]string{c.Family, c.Table, c.Name}] = true
+		}
+	}
 	var out []ForeignDNAT
 	for _, item := range listed.Nftables {
 		rule := item.Rule
-		if rule == nil || rule.Table == Table {
+		if rule == nil || rule.Table == Table || !prerouting[[3]string{rule.Family, rule.Table, rule.Chain}] {
 			continue
 		}
 		for _, found := range parseDNATRule(rule.Family, rule.Table, rule.Expr) {
@@ -67,23 +91,29 @@ func ParseForeignDNAT(data []byte) []ForeignDNAT {
 	return out
 }
 
-// parseDNATRule reads one rule's expressions: the protocol and destination
-// port matches before a dnat statement.
+// parseDNATRule reads one rule's expressions under the whitelist of
+// ParseForeignDNAT; it answers nothing for a rule with anything else.
 func parseDNATRule(family, table string, exprs []json.RawMessage) []ForeignDNAT {
 	var protocols []string
 	var ports []uint16
-	for _, raw := range exprs {
+	for i, raw := range exprs {
 		var expr map[string]json.RawMessage
-		if json.Unmarshal(raw, &expr) != nil {
-			continue
+		if json.Unmarshal(raw, &expr) != nil || len(expr) != 1 {
+			return nil
 		}
 		if match, ok := expr["match"]; ok {
-			protocols, ports = readMatch(match, protocols, ports)
+			var matched bool
+			if protocols, ports, matched = readMatch(match, protocols, ports); !matched {
+				return nil
+			}
+			continue
+		}
+		if _, ok := expr["counter"]; ok {
 			continue
 		}
 		dnat, ok := expr["dnat"]
-		if !ok {
-			continue
+		if !ok || i != len(exprs)-1 {
+			return nil
 		}
 		var statement struct {
 			Addr json.RawMessage `json:"addr"`
@@ -120,9 +150,12 @@ func parseDNATRule(family, table string, exprs []json.RawMessage) []ForeignDNAT 
 	return nil
 }
 
-// readMatch adds a match's protocol (meta l4proto, or tcp / udp payload)
-// and destination ports (`dport` of tcp, udp or th) to what was read.
-func readMatch(raw json.RawMessage, protocols []string, ports []uint16) ([]string, []uint16) {
+// readMatch adds a match's protocol (`meta l4proto`, or the tcp / udp
+// payload) and destination ports (`dport` of tcp, udp or th) to what was
+// read. It reports false for any other match, for an operator other than
+// `==`, for a value it cannot carry exactly (a range, an unknown protocol),
+// and for a second match of the same kind, which would narrow the first.
+func readMatch(raw json.RawMessage, protocols []string, ports []uint16) ([]string, []uint16, bool) {
 	var match struct {
 		Op   string `json:"op"`
 		Left struct {
@@ -136,35 +169,58 @@ func readMatch(raw json.RawMessage, protocols []string, ports []uint16) ([]strin
 		} `json:"left"`
 		Right json.RawMessage `json:"right"`
 	}
-	if json.Unmarshal(raw, &match) != nil || (match.Op != "" && match.Op != "==") {
-		return protocols, ports
+	if json.Unmarshal(raw, &match) != nil || match.Op != "==" {
+		return nil, nil, false
 	}
 	switch {
 	case match.Left.Meta != nil && match.Left.Meta.Key == "l4proto":
-		var names []string
-		for _, name := range stringsOf(match.Right) {
-			if name == "tcp" || name == "udp" {
-				names = append(names, name)
+		if len(protocols) > 0 {
+			return nil, nil, false
+		}
+		names := stringsOf(match.Right)
+		if len(names) == 0 {
+			return nil, nil, false
+		}
+		for _, name := range names {
+			if name != "tcp" && name != "udp" {
+				return nil, nil, false
 			}
 		}
-		if len(names) > 0 {
-			protocols = names
-		}
+		return names, ports, true
 	case match.Left.Payload != nil && match.Left.Payload.Field == "dport":
-		switch match.Left.Payload.Protocol {
+		if len(ports) > 0 {
+			return nil, nil, false
+		}
+		read, ok := portsOf(match.Right)
+		if !ok {
+			return nil, nil, false
+		}
+		switch protocol := match.Left.Payload.Protocol; protocol {
 		case "tcp", "udp":
-			protocols = []string{match.Left.Payload.Protocol}
+			if len(protocols) > 0 && !hasString(protocols, protocol) {
+				return nil, nil, false
+			}
+			protocols = []string{protocol}
 		case "th":
 			if len(protocols) == 0 {
 				// No l4proto match: the rule applies to both.
 				protocols = []string{"tcp", "udp"}
 			}
 		default:
-			return protocols, ports
+			return nil, nil, false
 		}
-		ports = portsOf(match.Right)
+		return protocols, read, true
 	}
-	return protocols, ports
+	return nil, nil, false
+}
+
+func hasString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }
 
 // stringsOf reads a string or a set of strings.
@@ -182,27 +238,29 @@ func stringsOf(raw json.RawMessage) []string {
 	return nil
 }
 
-// portsOf reads a port or a set of ports; ranges are left out.
-func portsOf(raw json.RawMessage) []uint16 {
+// portsOf reads a port or a set of plain ports; a range, a prefix or any
+// other element makes it fail.
+func portsOf(raw json.RawMessage) ([]uint16, bool) {
 	var one uint16
 	if json.Unmarshal(raw, &one) == nil && one != 0 {
-		return []uint16{one}
+		return []uint16{one}, true
 	}
 	var set struct {
 		Set []json.RawMessage `json:"set"`
 	}
-	if json.Unmarshal(raw, &set) != nil {
-		return nil
+	if json.Unmarshal(raw, &set) != nil || len(set.Set) == 0 {
+		return nil, false
 	}
 	var out []uint16
 	for _, element := range set.Set {
 		var n uint16
-		if json.Unmarshal(element, &n) == nil && n != 0 {
-			out = append(out, n)
+		if json.Unmarshal(element, &n) != nil || n == 0 {
+			return nil, false
 		}
+		out = append(out, n)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
+	return out, true
 }
 
 // String names a rule for logs and people.

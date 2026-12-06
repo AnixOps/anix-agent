@@ -135,10 +135,11 @@ func stripComments(text string) string {
 type cloudProbe struct {
 	id  string
 	url string
-	// anyStatus accepts any answer (a service only that provider's network
-	// has, even a refusal for a missing token). Otherwise it must be 200
-	// and one of dmi's words must be in the machine's DMI strings, as the
-	// address is shared by several providers.
+	// anyStatus: the address exists only inside that provider's network, so
+	// any HTTP answer from it (200, 401, 403, 404, ...) counts as a hit; a
+	// connection failure or a timeout does not. Without anyStatus the
+	// address is shared by several providers: the answer must be 200 and
+	// one of dmi's words must be in the machine's DMI strings.
 	anyStatus bool
 	dmi       []string
 }
