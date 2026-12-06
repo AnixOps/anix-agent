@@ -1,11 +1,15 @@
 package kernelfwd
 
 import (
+	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	networkv1 "github.com/AnixOps/anix-control/sdk/api/network/v1"
 )
@@ -97,5 +101,143 @@ func TestApplyKeepsCountersAndDeletesTheTable(t *testing.T) {
 	}
 	if err := m.Apply(nil); err != nil || scripts[len(scripts)-1] != "delete table inet "+Table {
 		t.Fatalf("no forwards delete the table: %v %q", err, scripts)
+	}
+}
+
+// fakeHost is an nft that keeps the table the Agent wrote, as the kernel
+// would: `-f -` installs it, `delete table` and a flush remove it.
+type fakeHost struct {
+	table   string
+	scripts int
+	// extra is a rule added to the table from outside.
+	extra bool
+}
+
+func (h *fakeHost) run(stdin string, args ...string) ([]byte, error) {
+	switch strings.Join(args, " ") {
+	case "-f -":
+		h.table, h.extra = stdin, false
+		h.scripts++
+	case "delete table inet " + Table:
+		h.table = ""
+	case "-j list counters table inet " + Table:
+		return []byte(`{"nftables":[{"metainfo":{}}]}`), nil
+	case "-j list table inet " + Table:
+		if h.table == "" {
+			return nil, errors.New("Error: No such file or directory")
+		}
+		// Handles and the packet counts of rules differ between reads.
+		rule := `{"rule":{"family":"inet","table":"edge_nat","chain":"prerouting","handle":%d,"expr":[{"dnat":{"family":"ip","addr":"198.51.100.9","port":8443}}]}}`
+		out := `{"nftables":[{"metainfo":{"version":"1.0.9"}},{"table":{"family":"inet","name":"edge_nat","handle":` + strconv.Itoa(h.scripts) + `}},` +
+			`{"counter":{"family":"inet","table":"edge_nat","name":"u_R2","handle":5,"packets":` + strconv.Itoa(h.scripts*7) + `,"bytes":1}},` +
+			fmt.Sprintf(rule, 10+h.scripts)
+		if h.extra {
+			out += `,{"rule":{"family":"inet","table":"edge_nat","chain":"prerouting","handle":99,"expr":[{"drop":null}]}}`
+		}
+		return []byte(out + `]}`), nil
+	}
+	return nil, nil
+}
+
+func healManager(t *testing.T) (*Manager, *fakeHost) {
+	t.Helper()
+	proc := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(proc, "net/ipv4"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	host := &fakeHost{}
+	m := &Manager{Proc: proc, NFT: host.run, HealEvery: time.Hour}
+	list, _ := forwards()
+	list[1].Targets = []*networkv1.ForwardTarget{{Host: "198.51.100.9", Port: 8443}}
+	list[1].Policy = &networkv1.ForwardPolicy{Health: &networkv1.ForwardHealth{Disabled: true}}
+	if err := m.Apply(list[1:]); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	return m, host
+}
+
+func TestHealRestoresADeletedTable(t *testing.T) {
+	m, host := healManager(t)
+	if restored, err := m.Heal(); restored || err != nil || host.scripts != 1 {
+		t.Fatalf("an untouched table is left alone (counters and handles move): %v %v %d", restored, err, host.scripts)
+	}
+	// An operator's reload that flushes the ruleset.
+	host.table = ""
+	restored, err := m.Heal()
+	if !restored || err != nil || host.scripts != 2 || !strings.Contains(host.table, "dnat ip to 198.51.100.9:8443") {
+		t.Fatalf("restore: %v %v %d\n%s", restored, err, host.scripts, host.table)
+	}
+	at, count := m.LastRestored()
+	if count != 1 || time.Since(at) > time.Minute {
+		t.Fatalf("restore time %v count %d", at, count)
+	}
+	if restored, _ := m.Heal(); restored || host.scripts != 2 {
+		t.Fatal("the restored table is the baseline again")
+	}
+}
+
+func TestHealRestoresAChangedTable(t *testing.T) {
+	m, host := healManager(t)
+	host.extra = true
+	if restored, err := m.Heal(); !restored || err != nil || host.scripts != 2 || host.extra {
+		t.Fatalf("a rule added from outside is replaced: %v %v %d", restored, err, host.scripts)
+	}
+}
+
+func TestHealDoesNothingWithoutForwards(t *testing.T) {
+	m, host := healManager(t)
+	if err := m.Apply(nil); err != nil {
+		t.Fatal(err)
+	}
+	if restored, err := m.Heal(); restored || err != nil || host.table != "" {
+		t.Fatalf("no forwards, no table to keep: %v %v %q", restored, err, host.table)
+	}
+	if _, count := m.LastRestored(); count != 0 {
+		t.Fatal("nothing was restored")
+	}
+}
+
+func TestPersistForwardingKeepsAnExistingDropIn(t *testing.T) {
+	dir := t.TempDir()
+	m := &Manager{SysctlDir: dir}
+	m.persistForwarding()
+	path := filepath.Join(dir, forwardDropIn)
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), "net.ipv4.ip_forward = 1") || strings.Contains(string(data), "ipv6") {
+		t.Fatalf("drop-in: %q %v", data, err)
+	}
+	if err := os.WriteFile(path, []byte("installer\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.persistForwarding()
+	if data, _ := os.ReadFile(path); string(data) != "installer\n" {
+		t.Fatalf("an existing drop-in is kept: %q", data)
+	}
+	// Only Proc set (a test): nothing is written.
+	other := t.TempDir()
+	(&Manager{Proc: t.TempDir()}).persistForwarding()
+	if entries, _ := os.ReadDir(other); len(entries) != 0 {
+		t.Fatal("unexpected files")
+	}
+}
+
+func TestApplyWritesTheDropIn(t *testing.T) {
+	m, _ := healManager(t)
+	m.SysctlDir = t.TempDir()
+	m.mu.Lock()
+	m.applied = ""
+	m.mu.Unlock()
+	if err := m.sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(m.SysctlDir, forwardDropIn)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Apply(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(m.SysctlDir, forwardDropIn)); err != nil {
+		t.Fatal("the drop-in stays when no forward is left")
 	}
 }

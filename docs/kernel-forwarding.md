@@ -1,0 +1,83 @@
+# Kernel forwarding (nftables)
+
+A plan's `kernel_forwards` (Control's `ENGINE_NFTABLES` forward hops) are run by
+the Agent itself in `kernelfwd/`, with no process listening on the forwarded
+port: connections to the port are rewritten in the kernel towards the targets.
+
+## The table
+
+The Agent owns one table, `inet edge_nat`, and touches nothing else: it never
+flushes the ruleset and never edits `/etc/nftables.conf` or other tables.
+
+- Prerouting: DNAT with `fib daddr type local` towards the healthy targets
+  (one target, or a map for several; `round_robin`, `random`, `ip_hash`,
+  `failover`).
+- Postrouting: masquerade for `ct status dnat` of each forwarded port.
+- Forward chain: per-forward byte counters, kept across table replacements.
+- The table is replaced whole with one `nft -f` (delete and create in the same
+  transaction). A plan with no kernel forwards deletes it.
+- `net.ipv4.ip_forward` is set to 1. IPv6 forwarding is the operator's: an IPv6
+  target without `net.ipv6.conf.all.forwarding=1` is reported as an error.
+
+## Hosts without a core
+
+A machine that runs only the Agent (no anix core, no anx-node) still runs
+kernel forwards. When the core runs no network model and the host is Linux with
+the `nft` command, the node still gets the network component:
+
+- It lists the network capability with no kinds (device `proxy-<node id>`).
+- It applies only the plan's `kernel_forwards` and reports their
+  `PortForwardStatus`.
+- Every other part of a plan (lines, ingresses, egresses, transports, port
+  forwards, reverse proxies) is not applied to anything; each is reported with
+  state `UNSUPPORTED` and the detail "this device runs no core: only kernel
+  forwards run here". A plan with kernel forwards and such parts is not
+  refused: the kernel forwards apply.
+
+A host with a core that runs the model behaves as before: kernel forwards stay
+with the Agent and the rest of the plan goes to the core.
+
+## Keeping the table
+
+Every 60 seconds the Agent reads its table back (`nft -j list table inet
+edge_nat`) and compares a hash of its chains, rules and counter declarations
+(handles and counter values left out, so traffic does not change it) with the
+hash taken right after it wrote the table. When the table is gone or differs,
+for example after `systemctl reload nftables` with a `flush ruleset` in the
+configuration, the Agent writes the current forwards again and logs one warning.
+`Manager.Heal()` does the same check on demand; `Manager.LastRestored()` answers
+the time and number of restores. Counters start from zero after a restore of a
+deleted table.
+
+To keep the table across a reload, the host's nftables configuration must not
+flush the whole ruleset (`flush ruleset`), or the Agent restores the table at
+the next check.
+
+## Forwarding across reboots
+
+When kernel forwards are applied, the Agent writes
+`/etc/sysctl.d/90-anixops-forward.conf` with `net.ipv4.ip_forward = 1`, only
+when that file does not exist (the installer's drop-in, which has more
+settings, is kept). The Agent never removes it, also when no forward is left:
+the file may be what the host's other forwarding relies on, and
+`ip_forward=1` does no harm to a host that forwards nothing.
+
+## Host scan helpers
+
+Read-only helpers in `kernelfwd` for status reports (not wired into reports
+yet):
+
+- `(*Manager).ScanForeignDNAT()` and `ParseForeignDNAT(json)`: DNAT rules of
+  tables other than `edge_nat` from `nft -j list ruleset` (table, family,
+  protocol, dport, target address and port; at most `MaxForeignDNAT` = 256;
+  rules it cannot read are skipped).
+- `ScanBoot()`: whether `/etc/nftables.conf` or
+  `/etc/sysconfig/nftables.conf` (and the files they include, one level)
+  contain `flush ruleset`, and `systemctl is-enabled nftables`.
+- `DetectCloudProvider()`: asks provider-internal metadata addresses for at
+  most one second in all and answers `aliyun`, `tencent`, `huawei`, `baidu`,
+  `volcengine`, `ucloud`, `jd`, `ksyun` or `""`. Providers that share
+  `169.254.169.254` are told apart by the machine's DMI strings.
+
+Documentation addresses (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`)
+are used in all examples and tests.

@@ -4,6 +4,21 @@
 
 ### Added
 
+- Kernel forwards: a host that runs only the Agent (no core with the network
+  model) but has nftables now runs the network plan's `kernel_forwards`: it
+  lists the network capability with no kinds, applies the kernel forwards,
+  reports their status, and reports every other part of a plan as
+  `UNSUPPORTED` instead of refusing the plan. Hosts with a core are unchanged.
+- Kernel forwards: every 60 seconds (and on demand, `Manager.Heal`) the Agent
+  checks that its `inet edge_nat` table is still as written and writes it again
+  when it was removed or changed from outside, with one warning; the restore
+  time is kept (`Manager.LastRestored`).
+- Kernel forwards: applying them also writes `/etc/sysctl.d/90-anixops-forward.conf`
+  (`net.ipv4.ip_forward = 1`) when no such drop-in exists, so forwarding
+  survives a reboot. It is never removed.
+- `kernelfwd`: read-only host scan helpers for later status reports
+  (`ParseForeignDNAT`, `ScanBoot`, `DetectCloudProvider`); see
+  `docs/kernel-forwarding.md`.
 - Mesh: pass expiring `address_allocations` from Control to a kernel that
   advertises `mesh_address_allocations`, for explicitly managed networks.
 - Mesh: enable legacy forwarding through the local `MeshLegacyForwarding`

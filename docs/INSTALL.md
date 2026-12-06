@@ -158,7 +158,10 @@ one line. Errors go to stderr, with Control's error code (`join_rejected`,
 
 A forwarding relay needs the kernel to forward. The Agent checks
 `net.ipv4.ip_forward` and `net.ipv6.conf.all.forwarding` at start and logs a
-warning when they are off; it never changes them itself. The drop-in:
+warning when they are off; it never changes the IPv6 one itself. When it
+applies kernel forwards (nftables, see [kernel-forwarding.md](kernel-forwarding.md))
+it turns IPv4 forwarding on and, if no drop-in exists yet, writes
+`/etc/sysctl.d/90-anixops-forward.conf` with that setting. The full drop-in:
 
 ```bash
 anix-agent forward sysctl-dropin | sudo tee /etc/sysctl.d/90-anixops-forward.conf
