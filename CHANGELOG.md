@@ -9,6 +9,9 @@
   lists the network capability with no kinds, applies the kernel forwards,
   reports their status, and reports every other part of a plan as
   `UNSUPPORTED` instead of refusing the plan. Hosts with a core are unchanged.
+- Node option `NetworkOnly`: with every node set and `Cores` empty, the Agent
+  starts no core (no `anx-node` needed) and only applies the network plan's
+  kernel forwards.
 - Kernel forwards: every 60 seconds (and on demand, `Manager.Heal`) the Agent
   checks that its `inet edge_nat` table is still as written and writes it again
   when it was removed or changed from outside, with one warning; the restore

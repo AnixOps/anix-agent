@@ -34,6 +34,15 @@ the `nft` command, the node still gets the network component:
   forwards run here". A plan with kernel forwards and such parts is not
   refused: the kernel forwards apply.
 
+### No kernel installed: `NetworkOnly`
+
+With no `anx-node` on the host, set `"NetworkOnly": true` on the node and
+leave `"Cores": []`. When every node is `NetworkOnly` and no core is
+configured, the Agent starts no core (the default core selection is skipped, so
+a missing `anx-node` is no concern), registers with Control, runs no
+inbounds or users for the node, and runs the network component above with
+nftables. The Agent's Hello lists the core as `none`.
+
 A host with a core that runs the model behaves as before: kernel forwards stay
 with the Agent and the rest of the plan goes to the core.
 
