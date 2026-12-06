@@ -938,6 +938,30 @@ func TestMeshWarnsWhenTheKernelDoesNotTakePaths(t *testing.T) {
 	}
 }
 
+// waypoint_relay on a kernel that does not take mesh_paths raises
+// paths_unsupported (the field is not sent); false, absent or an access
+// node raises none.
+func TestMeshWarnsWhenTheKernelDoesNotTakeWaypointRelay(t *testing.T) {
+	kernel := &fakeMesh{supported: true}
+	c := testMeshComponent(t, kernel, nil)
+	member := `,"mesh":{"networks":[` +
+		`{"id":"cn","name":"mesh-cn","secret":"s","secure_mode":true,"address":"10.150.0.5/16","native_keys":[],"waypoint_relay":true},` +
+		`{"id":"eu","name":"mesh-eu","secret":"s","secure_mode":true,"address":"10.151.0.5/16","native_keys":[],"waypoint_relay":false},` +
+		`{"id":"na","name":"mesh-na","secret":"s","secure_mode":true,"address":"10.152.0.5/16","native_keys":[],"role":"access","waypoint_relay":true}]}`
+	if err := c.apply(meshSnapshot(member)); err != nil {
+		t.Fatal(err)
+	}
+	status, _, _ := c.status(context.Background())
+	if !hasAlert(status.Networks[0].Alerts, panel.MeshAlertPathsUnsupported) ||
+		len(status.Networks[1].Alerts) != 0 || len(status.Networks[2].Alerts) != 0 {
+		t.Fatalf("status = %+v", status)
+	}
+	kernel.paths = true
+	if status, _, _ := c.status(context.Background()); len(status.Networks[0].Alerts) != 0 {
+		t.Fatalf("status = %+v", status)
+	}
+}
+
 // A network the Agent holds back raises no paths_unsupported.
 func TestMeshHeldNetworkRaisesNoPathsAlert(t *testing.T) {
 	kernel := &fakeMesh{supported: true}

@@ -360,6 +360,11 @@ func meshBody(networks []panel.MeshNetwork, take meshSections) map[string]any {
 		if len(n.Listen) > 0 {
 			node["listen"] = n.Listen
 		}
+		// waypoint_relay goes only when true, with mesh_paths, and not on an
+		// access node (which the kernel refuses with it).
+		if n.WaypointRelay && take.paths && n.Role != "access" {
+			node["waypoint_relay"] = true
+		}
 		config := map[string]any{
 			"tag": meshTagPrefix + n.ID, "type": "mesh", "config_version": 1,
 			"network": network, "node": node, "peers": n.Peers,

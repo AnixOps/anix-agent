@@ -48,9 +48,14 @@ type MeshNetwork struct {
 	AddressV6  string          `json:"address_v6,omitempty"`
 	Role       string          `json:"role,omitempty"`
 	Listen     json.RawMessage `json:"listen,omitempty"`
-	Peers      json.RawMessage `json:"peers,omitempty"`
-	Subnets    json.RawMessage `json:"subnets,omitempty"`
-	Routing    json.RawMessage `json:"routing,omitempty"`
+	// WaypointRelay asks this node to serve as a waypoint of other nodes'
+	// custom paths (the node layer's waypoint_relay). Absent or false: off.
+	// The Agent passes it only when true, only on a full node and only to a
+	// kernel that lists mesh_paths.
+	WaypointRelay bool            `json:"waypoint_relay,omitempty"`
+	Peers         json.RawMessage `json:"peers,omitempty"`
+	Subnets       json.RawMessage `json:"subnets,omitempty"`
+	Routing       json.RawMessage `json:"routing,omitempty"`
 	// DNS is the network's intranet names (enabled, suffix, names) and
 	// HostGroups its host groups (cidr, gateway, backup_gateway, the
 	// gateways by instance id). Control always sends both; the Agent

@@ -52,6 +52,10 @@
 - `dns`（内网域名，R28）与 `host_groups`（宿主组，R21、R25；网关以实例 ID 指定）由面板始终下发。内核拒绝未知字段，
   所以 Agent 只把本机内核支持的节交给内核：`features` 有 `mesh_dns`（内核 0.3 起）才带 `dns`（另有 `mesh_resolver_address` 才保留其中的 `resolver_address`，否则只去掉这一项），有 `mesh_host_groups`
   （内核 0.4 起）才带 `host_groups`，有 `mesh_external_bridge`（内核 0.4 起）才带 `external_bridge`（桥接节点才有此节）；值为 `null` 视同未下发；没有 `mesh_paths`（内核 0.5 起）时把非空的 `routing.paths` 列表置为 `[]`，有则原样下发；`paths` 不是列表时一律原样下发，新旧内核同样拒绝。内核升级重启后，Agent 按新的 `features` 重新发送，补上新支持的节。
+- `waypoint_relay`（布尔，节点层字段，与 `address`、`role`、`listen` 同级；Control 在每个网络条目里下发，缺省或 `false` 为关）：
+  为 `true` 时 Agent 把 `node.waypoint_relay: true` 放进 `PUT /v1/mesh` 的该网络，使本节点可作为他人自定义路径的途经点。
+  只在内核 `features` 列出 `mesh_paths` 且网络 `role` 不是 `access` 时才下发，否则省略该字段（内核拒绝未知字段，接入端带它会被拒绝整份配置），
+  并在该网络上报告警 `paths_unsupported`（内核无 `mesh_paths` 时）。`false` 或缺省一律不下发（内核默认关）。内核重启后的重发按重新读取的 `features` 决定。
 - `region_info`（地区显示信息；`null` 或 `{code, directory, border_addresses}`）与 `dns`、`host_groups` 同级，属于每个网络，Agent 原样透传，不解释其字段。只有内核 `features` 列出 `mesh_region_info` 时才放进 `PUT /v1/mesh` 的网络，否则丢弃（内核拒绝未知字段，带它会使整份配置被拒）；只有 `managed`（或未写 `kind`）的网络才带它：内核对 `legacy` 网络带非 `null` 的 `region_info` 会拒绝整份配置，所以其他 `kind` 一律丢弃，并按网络 ID 记一次 Debug 日志；值为 `null` 视同未下发。内核重启后的重发按重新读取的 `features` 决定。
 - `address_allocations` 是本地区网络的限时地址分配信息，与 `region_info` 同级。Agent 仅在面板明确下发 `kind: managed` 且内核列出 `mesh_address_allocations` 时原样透传。字段缺省或为 `null` 时省略。内核重启后的重发按重新读取的能力办理，Agent 不改写有效期。
 - 一个 Agent 进程里由第一个带内核的节点驱动组网（内核只运行一套网络）。

@@ -590,6 +590,33 @@ func TestMeshRoutingPaths(t *testing.T) {
 	}
 }
 
+// node.waypoint_relay goes only when true, with mesh_paths, and not on an
+// access node.
+func TestMeshWaypointRelay(t *testing.T) {
+	nodeOf := func(mutate func(*panel.MeshNetwork), paths bool) map[string]any {
+		network := testMeshNetwork()
+		mutate(&network)
+		body := meshBody([]panel.MeshNetwork{network}, meshSections{nativeKeys: true, paths: paths})["networks"].([]map[string]any)[0]
+		return body["node"].(map[string]any)
+	}
+	if node := nodeOf(func(n *panel.MeshNetwork) { n.WaypointRelay = true }, true); node["waypoint_relay"] != true {
+		t.Fatalf("with mesh_paths: %v", node)
+	}
+	if node := nodeOf(func(n *panel.MeshNetwork) { n.WaypointRelay = true }, false); node["waypoint_relay"] != nil {
+		t.Fatalf("without mesh_paths: %v", node)
+	}
+	if node := nodeOf(func(n *panel.MeshNetwork) { n.WaypointRelay = true; n.Role = "access" }, true); node["waypoint_relay"] != nil {
+		t.Fatalf("access node: %v", node)
+	}
+	if node := nodeOf(func(n *panel.MeshNetwork) {}, true); node["waypoint_relay"] != nil {
+		t.Fatalf("absent: %v", node)
+	}
+	var network panel.MeshNetwork
+	if err := json.Unmarshal([]byte(`{"id":"cn","waypoint_relay":true}`), &network); err != nil || !network.WaypointRelay {
+		t.Fatalf("decode: %+v %v", network, err)
+	}
+}
+
 // mesh_paths is taken from the features, and only together with mesh.
 func TestMeshPathsFeature(t *testing.T) {
 	api, server := newFakeAPI(t)
