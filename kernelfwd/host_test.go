@@ -70,9 +70,13 @@ func TestDetectCloud(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	// A provider address nothing answers on.
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closedURL := closed.URL
+	closed.Close()
 	probes := []cloudProbe{
 		{id: "aliyun", url: server.URL + "/ali", anyStatus: true},
-		{id: "tencent", url: server.URL + "/none", anyStatus: true},
+		{id: "tencent", url: closedURL + "/none", anyStatus: true},
 		{id: "huawei", url: server.URL + "/huawei", dmi: []string{"huawei"}},
 		{id: "baidu", url: server.URL + "/huawei", dmi: []string{"baidu"}},
 	}

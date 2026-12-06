@@ -73,6 +73,9 @@ func TestApplyKeepsCountersAndDeletesTheTable(t *testing.T) {
 		switch strings.Join(args, " ") {
 		case "-j list counters table inet " + Table:
 			return []byte(`{"nftables":[{"metainfo":{}},{"counter":{"family":"inet","name":"u_R2","table":"edge_nat","packets":3,"bytes":700}}]}`), nil
+		case "-j list table inet " + Table:
+			// The listing Apply keeps as the baseline the table is healed to.
+			return []byte(`{"nftables":[{"metainfo":{}},{"table":{"family":"inet","name":"edge_nat"}}]}`), nil
 		case "-f -":
 			scripts = append(scripts, stdin)
 		default:
