@@ -11,6 +11,11 @@ import (
 // ParseForeignDNAT answer.
 const MaxForeignDNAT = 256
 
+// maxForeignDNATText is the longest table, family or target address a
+// ForeignDNAT carries (the panel's limit); a rule with a longer one is
+// skipped before MaxForeignDNAT counts it.
+const maxForeignDNATText = 255
+
 // ForeignDNAT is a DNAT rule of a table the Agent does not own: what the
 // host already forwards by itself. It is read only; the Agent never
 // changes such a table.
@@ -81,7 +86,13 @@ func ParseForeignDNAT(data []byte) []ForeignDNAT {
 		if rule == nil || rule.Table == Table || !prerouting[[3]string{rule.Family, rule.Table, rule.Chain}] {
 			continue
 		}
+		if len(rule.Family) > maxForeignDNATText || len(rule.Table) > maxForeignDNATText {
+			continue
+		}
 		for _, found := range parseDNATRule(rule.Family, rule.Table, rule.Expr) {
+			if len(found.ToAddr) > maxForeignDNATText {
+				continue
+			}
 			if len(out) >= MaxForeignDNAT {
 				return out
 			}
