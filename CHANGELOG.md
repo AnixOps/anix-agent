@@ -4,6 +4,9 @@
 
 ### Added
 
+- Mesh: pass the node-level `waypoint_relay` from Control to a kernel that
+  advertises `mesh_paths`, only when true and not on an access node;
+  otherwise it is omitted and the network reports `paths_unsupported`.
 - Mesh: pass expiring `address_allocations` from Control to a kernel that
   advertises `mesh_address_allocations`, for explicitly managed networks.
 - Mesh: enable legacy forwarding through the local `MeshLegacyForwarding`
