@@ -20,6 +20,11 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) error {
 
 // ApiConfig is a node's connection to Control.
 type ApiConfig struct {
+	// NetworkOnly makes the node run no proxy core: the Agent registers
+	// with Control and runs only what it does itself (the network plan's
+	// kernel forwards, through nftables). With every node NetworkOnly and
+	// no Cores, no core is started and anx-node is not needed.
+	NetworkOnly bool `json:"NetworkOnly"`
 	// APIHost is Control's URL. It names the node's tag and is the stream
 	// host when GRPCHost is empty.
 	APIHost        string `json:"ApiHost"`

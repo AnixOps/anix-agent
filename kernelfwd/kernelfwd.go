@@ -10,12 +10,15 @@ package kernelfwd
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,10 +26,26 @@ import (
 	"time"
 
 	networkv1 "github.com/AnixOps/anix-control/sdk/api/network/v1"
+	log "github.com/sirupsen/logrus"
 )
 
 // Table is the Agent's nftables table (family inet).
 const Table = "edge_nat"
+
+const (
+	// ctMark is the conntrack mark bits the Agent sets on the connections
+	// its own DNAT rules rewrote. Masquerade and the counters match only
+	// these, so a connection that another table (the operator's own DNAT)
+	// rewrote on the same port is neither masqueraded nor counted. The bits
+	// are or-ed into the connection's mark, other bits are left alone.
+	ctMark = "0x41580000"
+	// ourDNAT matches the connections the Agent's rules rewrote.
+	ourDNAT = "ct mark & " + ctMark + " == " + ctMark
+	// preroutingPriority is dstnat (-100) minus one: the Agent's rules run
+	// before the nat chains of other tables at the usual priority, so the
+	// rules of the panel win over the operator's own DNAT on the same port.
+	preroutingPriority = "-101"
+)
 
 const (
 	defaultInterval = 5 * time.Second
@@ -41,6 +60,16 @@ type Manager struct {
 	NFT func(stdin string, args ...string) ([]byte, error)
 	// Proc is the root of the sysctl files ("/proc/sys" when empty).
 	Proc string
+	// SysctlDir is where the sysctl drop-in that keeps IPv4 forwarding on
+	// across reboots goes ("/etc/sysctl.d" when empty and Proc is empty
+	// too; with only Proc set, as in tests, no drop-in is written).
+	SysctlDir string
+	// HealEvery spaces out the checks that the table is still there
+	// (healInterval when zero).
+	HealEvery time.Duration
+
+	// syncMu keeps one table replacement at a time.
+	syncMu sync.Mutex
 
 	mu       sync.Mutex
 	forwards []*networkv1.KernelForward
@@ -48,6 +77,13 @@ type Manager struct {
 	applied  string
 	err      error
 	stop     chan struct{}
+	// baseline is the fingerprint of the table as the Agent last wrote it,
+	// epoch counts Apply calls, and restored/restores record the times the
+	// table had to be written again.
+	baseline string
+	epoch    uint64
+	restored time.Time
+	restores int
 }
 
 type target struct {
@@ -72,7 +108,8 @@ type health struct {
 func (m *Manager) Apply(forwards []*networkv1.KernelForward) error {
 	m.mu.Lock()
 	old := m.targets
-	m.forwards, m.targets, m.applied = forwards, map[string][]*target{}, ""
+	m.forwards, m.targets, m.applied, m.baseline = forwards, map[string][]*target{}, "", ""
+	m.epoch++
 	for _, forward := range forwards {
 		for _, t := range forward.GetTargets() {
 			next := &target{host: t.GetHost(), port: t.GetPort(), weight: max(t.GetWeight(), 1), priority: t.GetPriority()}
@@ -101,6 +138,7 @@ func (m *Manager) Apply(forwards []*networkv1.KernelForward) error {
 	m.mu.Lock()
 	m.stop = make(chan struct{})
 	go m.loop(m.stop, interval(forwards))
+	go m.healLoop(m.stop)
 	m.mu.Unlock()
 	return err
 }
@@ -125,6 +163,135 @@ func (m *Manager) loop(stop chan struct{}, every time.Duration) {
 		case <-ticker.C:
 			m.check(context.Background())
 			_ = m.sync()
+		}
+	}
+}
+
+// healInterval spaces out the checks that the table is still as written.
+const healInterval = 60 * time.Second
+
+func (m *Manager) healLoop(stop chan struct{}) {
+	every := m.HealEvery
+	if every <= 0 {
+		every = healInterval
+	}
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			_, _ = m.Heal()
+		}
+	}
+}
+
+// Heal checks that the table is still the one the Agent wrote and, when
+// it is gone or was changed from outside (for example a reload of the
+// host's nftables service that flushes the ruleset), writes the current
+// forwards again and logs one warning. It reports whether it restored the
+// table. Counters start from zero after a restore of a deleted table.
+func (m *Manager) Heal() (bool, error) {
+	m.mu.Lock()
+	active, baseline, epoch := len(m.forwards) > 0 && m.applied != "", m.baseline, m.epoch
+	m.mu.Unlock()
+	if !active {
+		return false, nil
+	}
+	now, err := m.fingerprint()
+	reason := "was removed"
+	if err == nil {
+		if baseline == "" {
+			m.mu.Lock()
+			if m.epoch == epoch && m.baseline == "" {
+				m.baseline = now
+			}
+			m.mu.Unlock()
+			return false, nil
+		}
+		if now == baseline {
+			return false, nil
+		}
+		reason = "was changed"
+	}
+	m.mu.Lock()
+	if m.epoch != epoch {
+		m.mu.Unlock()
+		return false, nil
+	}
+	m.applied = ""
+	m.mu.Unlock()
+	if err := m.sync(); err != nil {
+		log.WithError(err).WithField("table", Table).Warn("The forwarding table " + reason + " outside the Agent and could not be restored")
+		return false, err
+	}
+	m.mu.Lock()
+	m.restored, m.restores = time.Now(), m.restores+1
+	m.mu.Unlock()
+	log.WithField("table", Table).Warn("The forwarding table " + reason + " outside the Agent; restored it")
+	return true, nil
+}
+
+// LastRestored answers when Heal last wrote the table again, and how many
+// times it did; the zero time and 0 when it never did.
+func (m *Manager) LastRestored() (time.Time, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.restored, m.restores
+}
+
+// fingerprint reads the table and answers a hash of its objects without
+// handles and counter values, so it changes only when a chain, rule or
+// counter declaration does.
+func (m *Manager) fingerprint() (string, error) {
+	out, err := m.nft("", "-j", "list", "table", "inet", Table)
+	if err != nil {
+		return "", err
+	}
+	return fingerprintOf(out)
+}
+
+func fingerprintOf(out []byte) (string, error) {
+	var listed struct {
+		Nftables []map[string]any `json:"nftables"`
+	}
+	if err := json.Unmarshal(out, &listed); err != nil {
+		return "", fmt.Errorf("read the table: %w", err)
+	}
+	var parts []string
+	for _, item := range listed.Nftables {
+		if _, meta := item["metainfo"]; meta {
+			continue
+		}
+		if c, ok := item["counter"].(map[string]any); ok {
+			parts = append(parts, fmt.Sprintf("counter %v", c["name"]))
+			continue
+		}
+		dropHandles(item)
+		encoded, err := json.Marshal(item)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, string(encoded))
+	}
+	if len(parts) == 0 {
+		return "", fmt.Errorf("the table has no objects")
+	}
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func dropHandles(value any) {
+	switch v := value.(type) {
+	case map[string]any:
+		delete(v, "handle")
+		for _, inner := range v {
+			dropHandles(inner)
+		}
+	case []any:
+		for _, inner := range v {
+			dropHandles(inner)
 		}
 	}
 }
@@ -228,6 +395,8 @@ func hasTCP(forward *networkv1.KernelForward) bool {
 // sync replaces the table when its rules changed, seeding the counters
 // with their current values.
 func (m *Manager) sync() error {
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
 	m.mu.Lock()
 	rules, v6 := render(m.forwards, m.targets)
 	if rules == m.applied {
@@ -241,12 +410,17 @@ func (m *Manager) sync() error {
 	m.mu.Unlock()
 	err := m.enableForwarding(v6)
 	if err == nil {
+		m.persistForwarding()
 		_, err = m.nft(script(rules, ids, m.counters()), "-f", "-")
+	}
+	baseline := ""
+	if err == nil {
+		baseline, _ = m.fingerprint()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.err = err; err == nil {
-		m.applied = rules
+		m.applied, m.baseline = rules, baseline
 	}
 	return err
 }
@@ -268,6 +442,35 @@ func (m *Manager) enableForwarding(v6 bool) error {
 		}
 	}
 	return nil
+}
+
+// forwardDropIn is the sysctl drop-in the installer writes
+// (`anix-agent forward sysctl-dropin`); the Agent writes the same file name
+// with only IPv4 forwarding, when no such file exists.
+const forwardDropIn = "90-anixops-forward.conf"
+
+// persistForwarding keeps IPv4 forwarding on across reboots. An existing
+// drop-in (the installer's, or one written here before) is left alone. The
+// file is never removed, not even when no forward is left: it may be what
+// the host's other forwarding relies on, and net.ipv4.ip_forward=1 does no
+// harm to a host that routes nothing. Failures are only logged: forwarding
+// is on now either way.
+func (m *Manager) persistForwarding() {
+	dir := m.SysctlDir
+	if dir == "" {
+		if m.Proc != "" {
+			return
+		}
+		dir = "/etc/sysctl.d"
+	}
+	path := filepath.Join(dir, forwardDropIn)
+	if _, err := os.Stat(path); err == nil {
+		return
+	}
+	content := "# Written by the AnixOps Agent for kernel forwarding (nftables DNAT).\nnet.ipv4.ip_forward = 1\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil { // #nosec G306 -- a sysctl drop-in.
+		log.WithError(err).WithField("path", path).Warn("Could not write the sysctl drop-in that keeps IPv4 forwarding on after a reboot")
+	}
 }
 
 func counterName(direction, id string) string {
@@ -393,14 +596,14 @@ func render(forwards []*networkv1.KernelForward, targets map[string][]*target) (
 			if !listen.IsUnspecified() {
 				match = family + " daddr " + listen.String() + " " + match
 			}
-			fmt.Fprintf(&pre, "\t\t%s dnat %s %s\n", match, family, dnatTo(family, forward.GetPolicy().GetBalance(), backends))
+			fmt.Fprintf(&pre, "\t\t%s ct mark set ct mark | %s dnat %s %s\n", match, ctMark, family, dnatTo(family, forward.GetPolicy().GetBalance(), backends))
 		}
-		original := l4 + " ct status dnat ct original proto-dst " + strconv.Itoa(int(port))
+		original := l4 + " ct status dnat " + ourDNAT + " ct original proto-dst " + strconv.Itoa(int(port))
 		fmt.Fprintf(&post, "\t\t%s masquerade\n", original)
 		fmt.Fprintf(&fwd, "\t\t%s ct direction original counter name %s\n", original, counterName("u", id))
 		fmt.Fprintf(&fwd, "\t\t%s ct direction reply counter name %s\n", original, counterName("d", id))
 	}
-	return "\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n" + pre.String() + "\t}\n" +
+	return "\tchain prerouting {\n\t\ttype nat hook prerouting priority " + preroutingPriority + "; policy accept;\n" + pre.String() + "\t}\n" +
 		"\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n" + post.String() + "\t}\n" +
 		"\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n" + fwd.String() + "\t}\n", v6
 }

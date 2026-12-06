@@ -37,6 +37,17 @@ import (
 // networkStatusInterval spaces out the status reports between plans.
 var networkStatusInterval = time.Minute
 
+// nftablesAvailable tells whether this host can run kernel forwards by
+// itself: Linux with the nft command. A node whose core runs no network
+// model then still runs the plan's kernel forwards (no kernel needed).
+var nftablesAvailable = func() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	_, err := exec.LookPath("nft")
+	return err == nil
+}
+
 // networkRouting answers the policy-routing manager of the host, nil when
 // it has none (not Linux, or no ip command): the Agent then runs no egress
 // that needs routing.
@@ -91,7 +102,9 @@ func KeyRotator(config anxserver.RotationConfig) *anxserver.Rotator {
 // of its line.
 var routedEgressKinds = []string{network.EgressDedicatedIP}
 
-// networkComponent runs one device's plan on the core.
+// networkComponent runs one device's plan on the core. Without a core that
+// runs the model (applier nil) it runs only the plan's kernel forwards
+// through nftables, and reports every other part of a plan unsupported.
 type networkComponent struct {
 	device  string
 	applier vCore.NetworkApplier
@@ -102,6 +115,9 @@ type networkComponent struct {
 	servers *anxserver.Manager
 	// kernel runs the plan's kernel forwards (nftables).
 	kernel *kernelfwd.Manager
+	// firewall reads the host's nftables for the status, nil when the host
+	// has none.
+	firewall *hostFirewallReader
 
 	mu         sync.Mutex
 	client     *agentapi.Client
@@ -116,18 +132,23 @@ type networkComponent struct {
 }
 
 // newNetworkComponent answers the network component of proxy node nodeID
-// on core, nil when the core runs no component of the model.
+// on core. A core that runs no component of the model gets one only when
+// the host has nftables (kernel-less mode: the kernel forwards of a plan
+// are applied, the rest is reported unsupported); else nil.
 func newNetworkComponent(nodeID int, core vCore.Core) *networkComponent {
+	device := agentcontrol.AgentNode{Kind: agentcontrol.NodeKindProxy, ID: uint32(nodeID)}.String() // #nosec G115 -- node IDs are uint32 on the wire.
 	applier, ok := core.(vCore.NetworkApplier)
 	if !ok || len(applier.NetworkKinds()) == 0 {
-		return nil
+		if !nftablesAvailable() {
+			return nil
+		}
+		return newKernelOnlyComponent(device)
 	}
-	device := agentcontrol.AgentNode{Kind: agentcontrol.NodeKindProxy, ID: uint32(nodeID)}.String() // #nosec G115 -- node IDs are uint32 on the wire.
 	kinds := make([]*networkv1.KindSupport, 0, len(applier.NetworkKinds()))
 	for _, kind := range applier.NetworkKinds() {
 		kinds = append(kinds, proto.Clone(kind).(*networkv1.KindSupport))
 	}
-	caps := &networkv1.DeviceCapabilities{DeviceRef: device, Kinds: kinds}
+	caps := &networkv1.DeviceCapabilities{DeviceRef: device, Kinds: kinds, KernelForwards: nftablesAvailable()}
 	routes := networkRouting()
 	if routes != nil {
 		routes.First, routes.Last = network.RoutingRange(caps)
@@ -146,7 +167,18 @@ func newNetworkComponent(nodeID int, core vCore.Core) *networkComponent {
 	}
 	return &networkComponent{
 		device: device, applier: applier, caps: caps, routes: routes, servers: servers, kernel: &kernelfwd.Manager{},
+		// Only a kernel-less node reports the host firewall; a node with a
+		// core does not scan the ruleset.
 		wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
+	}
+}
+
+// newKernelOnlyComponent answers the component of a device without a core.
+func newKernelOnlyComponent(device string) *networkComponent {
+	return &networkComponent{
+		device: device, caps: &networkv1.DeviceCapabilities{DeviceRef: device, KernelForwards: true}, kernel: &kernelfwd.Manager{},
+		firewall: newHostFirewallReader(true),
+		wake:     make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
 	}
 }
 
@@ -238,6 +270,9 @@ func (c *networkComponent) apply(snapshot *agentv1pb.ConfigSnapshot) error {
 	if err := network.Check(plan); err != nil {
 		return agentapi.InvalidConfig(fmt.Errorf("network plan: %w", err))
 	}
+	if c.applier == nil {
+		return c.applyKernelForwards(plan)
+	}
 	if unsupported := network.Unsupported(plan, c.caps); len(unsupported) > 0 {
 		return fmt.Errorf("network plan: this Agent does not run %s", strings.Join(unsupported, ", "))
 	}
@@ -284,6 +319,74 @@ func (c *networkComponent) apply(snapshot *agentv1pb.ConfigSnapshot) error {
 		return fmt.Errorf("network plan generation %d: %w", plan.GetGeneration(), applyErr)
 	}
 	return nil
+}
+
+// applyKernelForwards runs a plan on a device without a core: the kernel
+// forwards apply, nothing else does (the rest of the plan is not applied
+// anywhere and each part is reported unsupported with the next status).
+func (c *networkComponent) applyKernelForwards(plan *networkv1.NetworkPlan) error {
+	c.mu.Lock()
+	current := c.plan
+	c.mu.Unlock()
+	if current != nil && current.GetHash() == plan.GetHash() && current.GetGeneration() == plan.GetGeneration() {
+		return nil
+	}
+	kernelErr := c.kernel.Apply(plan.GetKernelForwards())
+	c.mu.Lock()
+	c.plan = plan
+	c.mu.Unlock()
+	entry := c.logger().WithFields(log.Fields{"generation": plan.GetGeneration(), "kernel_forwards": len(plan.GetKernelForwards())})
+	if parts := unsupportedParts(plan); parts != nil {
+		entry.WithField("unsupported", len(parts.GetComponents())+len(parts.GetPortForwards())+len(parts.GetReverseProxies())).Warn("Applied the kernel forwards of the device's network plan; this device has no core, so the rest of it is not run")
+	} else {
+		entry.Info("Applied the device's network plan")
+	}
+	c.report(nil)
+	if kernelErr != nil {
+		return fmt.Errorf("network plan generation %d: %w", plan.GetGeneration(), kernelErr)
+	}
+	return nil
+}
+
+// noCoreDetail is the detail of a part a device without a core cannot run.
+const noCoreDetail = "this device runs no core: only kernel forwards run here"
+
+// unsupportedParts answers the status of each part of plan other than its
+// kernel forwards: the components, port forwards and reverse proxies of a
+// plan that a device without a core does not run.
+func unsupportedParts(plan *networkv1.NetworkPlan) *networkv1.NetworkStatus {
+	status := &networkv1.NetworkStatus{}
+	add := func(component networkv1.Component, id string) {
+		status.Components = append(status.Components, &networkv1.ComponentStatus{
+			Component: component, Id: id, State: networkv1.ComponentState_COMPONENT_STATE_UNSUPPORTED, Detail: noCoreDetail,
+		})
+	}
+	for _, line := range plan.GetLines() {
+		add(networkv1.Component_COMPONENT_LINE, line.GetId())
+	}
+	for _, ingress := range plan.GetIngresses() {
+		add(networkv1.Component_COMPONENT_INGRESS, ingress.GetId())
+	}
+	for _, egress := range plan.GetEgresses() {
+		add(networkv1.Component_COMPONENT_EGRESS, egress.GetId())
+	}
+	for _, transport := range plan.GetTransports() {
+		add(networkv1.Component_COMPONENT_TRANSPORT, transport.GetId())
+	}
+	for _, forward := range plan.GetPortForwards() {
+		status.PortForwards = append(status.PortForwards, &networkv1.PortForwardStatus{
+			Id: forward.GetId(), State: networkv1.ComponentState_COMPONENT_STATE_UNSUPPORTED, Detail: noCoreDetail,
+		})
+	}
+	for _, proxy := range plan.GetReverseProxies() {
+		status.ReverseProxies = append(status.ReverseProxies, &networkv1.ReverseProxyStatus{
+			Id: proxy.GetId(), State: networkv1.ComponentState_COMPONENT_STATE_UNSUPPORTED, Detail: noCoreDetail,
+		})
+	}
+	if len(status.Components)+len(status.PortForwards)+len(status.ReverseProxies) == 0 {
+		return nil
+	}
+	return status
 }
 
 // listKind lists kind v1 with the Agent as an executor. A kind is listed
@@ -379,6 +482,11 @@ func (c *networkComponent) report(status *networkv1.NetworkStatus) {
 			return
 		}
 		status = &networkv1.NetworkStatus{}
+	} else if status == nil && c.applier == nil {
+		status = &networkv1.NetworkStatus{}
+		if parts := unsupportedParts(plan); parts != nil {
+			status.Components, status.PortForwards, status.ReverseProxies = parts.Components, parts.PortForwards, parts.ReverseProxies
+		}
 	} else if status == nil {
 		read, err := c.applier.NetworkStatus()
 		if err != nil {
@@ -392,6 +500,9 @@ func (c *networkComponent) report(status *networkv1.NetworkStatus) {
 	if c.servers != nil && plan != nil {
 		status.Components = append(status.Components, c.servers.Status()...)
 		status.Components = hopIngressStates(plan, status.Components)
+	}
+	if c.firewall != nil {
+		status.HostFirewall = c.firewall.read(c.kernel)
 	}
 	status.PublicKeys = append(status.PublicKeys, keys...)
 	if len(status.GetInterfaces()) == 0 {

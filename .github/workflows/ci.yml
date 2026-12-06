@@ -166,10 +166,36 @@ jobs:
           git diff --exit-code -- api/anxmgmt
           test -z "$(git ls-files --others --exclude-standard -- api/anxmgmt)"
 
+  kernelfwd-netns:
+    # Real nft in a fresh network namespace (kernelfwd/netns_test.go): the
+    # table, the self-heal after a ruleset flush and the order against a
+    # hand-written nat table. A separate job, so the others are not slower.
+    name: kernelfwd real nft (netns)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout codebase
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.11"
+
+      - name: Install nftables
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nftables
+
+      - name: Build the kernelfwd test binary
+        run: GOEXPERIMENT=jsonv2 GOWORK=off go test -c -o "$RUNNER_TEMP/kernelfwd.test" ./kernelfwd
+
+      - name: Run the real nft tests in a new network namespace
+        # unshare -n gives the tests a namespace of their own, so flushing
+        # the ruleset does not touch the runner.
+        run: sudo unshare -n env ANIX_TEST_NETNS=1 "$RUNNER_TEMP/kernelfwd.test" -test.run 'TestNetns' -test.v -test.count=1
+
   ci-summary:
     # The single required check for pull requests and the merge queue.
     name: CI summary
-    needs: [govulncheck, test]
+    needs: [govulncheck, test, kernelfwd-netns]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:

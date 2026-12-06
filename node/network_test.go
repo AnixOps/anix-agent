@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"github.com/AnixOps/anix-agent/v5/anxserver"
 	agentapi "github.com/AnixOps/anix-agent/v5/api/agent"
 	vCore "github.com/AnixOps/anix-agent/v5/core"
+	"github.com/AnixOps/anix-agent/v5/kernelfwd"
 	"github.com/AnixOps/anix-agent/v5/networkroute"
 	agentv1pb "github.com/AnixOps/anix-control/sdk/api/agent/v1"
 	networkv1 "github.com/AnixOps/anix-control/sdk/api/network/v1"
@@ -85,6 +87,14 @@ func withoutRouting(t *testing.T) {
 	networkRouting = func() *networkroute.Manager { return nil }
 	t.Cleanup(func() { networkRouting = previous })
 	withoutServers(t)
+	withNftables(t, false)
+}
+
+// withNftables makes the host have nftables, or not.
+func withNftables(t *testing.T, available bool) {
+	previous := nftablesAvailable
+	nftablesAvailable = func() bool { return available }
+	t.Cleanup(func() { nftablesAvailable = previous })
 }
 
 // withoutServers makes the components of the test have no anx-server.
@@ -338,4 +348,128 @@ func TestHopIngressStatesFollowAcceptingTransports(t *testing.T) {
 	require.Len(t, only, 2)
 	assert.Equal(t, down, only[1].GetState())
 	assert.Equal(t, "restarting", only[1].GetDetail())
+}
+
+// kernelForwardPlan is a plan for proxy-1 with kernel forwards besides an
+// ingress and an egress that only a core runs.
+func kernelForwardPlan(withCore bool) *networkv1.NetworkPlan {
+	plan := &networkv1.NetworkPlan{DeviceRef: "proxy-1"}
+	if withCore {
+		plan = devicePlan(1, network.EgressNATDirect)
+	}
+	plan.KernelForwards = []*networkv1.KernelForward{{
+		Id: "kf-1", Listen: &networkv1.Endpoint{Address: "0.0.0.0", Port: 20022}, Protocols: []string{"tcp"},
+		Targets: []*networkv1.ForwardTarget{{Host: "192.0.2.10", Port: 22222}},
+		Policy:  &networkv1.ForwardPolicy{Health: &networkv1.ForwardHealth{Disabled: true}},
+	}}
+	network.Stamp(plan, network.Generation{Generation: 0})
+	return plan
+}
+
+// Without a core that runs the model, a host with nftables still gets the
+// component: it lists no kinds, applies the kernel forwards and reports the
+// rest of the plan unsupported without handing it to anything.
+func TestNetworkComponentWithoutACoreRunsKernelForwards(t *testing.T) {
+	withoutRouting(t)
+	assert.Nil(t, newNetworkComponent(1, struct{ vCore.Core }{}), "no nftables, no component")
+	withNftables(t, true)
+	for _, core := range []vCore.Core{struct{ vCore.Core }{}, &fakeNetworkCore{}} {
+		component := newNetworkComponent(7, core)
+		require.NotNil(t, component)
+		assert.Equal(t, "proxy-7", component.device)
+		assert.Nil(t, component.applier)
+		capability, err := component.HelloCapability()
+		require.NoError(t, err)
+		caps, listed, err := network.DeviceCapabilitiesFromHello([]*agentv1pb.Capability{capability}, "proxy-7")
+		require.NoError(t, err)
+		require.True(t, listed)
+		assert.Empty(t, caps.GetKinds())
+	}
+
+	component := newNetworkComponent(1, struct{ vCore.Core }{})
+	var scripts []string
+	proc := t.TempDir()
+	require.NoError(t, os.MkdirAll(proc+"/net/ipv4", 0o755))
+	component.kernel = &kernelfwd.Manager{Proc: proc, NFT: func(stdin string, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "-f -" {
+			scripts = append(scripts, stdin)
+		}
+		return nil, nil
+	}}
+	defer component.close()
+
+	plan := kernelForwardPlan(true)
+	require.NoError(t, component.apply(networkSnapshot(t, plan)))
+	require.Len(t, scripts, 1)
+	assert.Contains(t, scripts[0], "dnat ip to 192.0.2.10:22222")
+	assert.Equal(t, plan.GetHash(), component.plan.GetHash())
+	// The same plan again changes nothing.
+	require.NoError(t, component.apply(networkSnapshot(t, plan)))
+	assert.Len(t, scripts, 1)
+
+	parts := unsupportedParts(plan)
+	require.NotNil(t, parts)
+	states := map[string]networkv1.ComponentState{}
+	for _, part := range parts.GetComponents() {
+		states[part.GetComponent().String()+"/"+part.GetId()] = part.GetState()
+	}
+	assert.Equal(t, networkv1.ComponentState_COMPONENT_STATE_UNSUPPORTED, states["COMPONENT_INGRESS/in-1"])
+	assert.Equal(t, networkv1.ComponentState_COMPONENT_STATE_UNSUPPORTED, states["COMPONENT_EGRESS/eg-1"])
+	assert.Nil(t, unsupportedParts(kernelForwardPlan(false)), "kernel forwards alone are all supported")
+
+	// A plan for another device is still refused.
+	other := kernelForwardPlan(false)
+	other.DeviceRef = "proxy-2"
+	require.ErrorIs(t, component.apply(networkSnapshot(t, other)), agentapi.ErrConfigInvalid)
+}
+
+// A core that runs the model keeps getting the plan as before: the kernel
+// forwards stay with the Agent, the rest goes to the core.
+func TestNetworkComponentWithACoreKeepsItsBehaviour(t *testing.T) {
+	withoutRouting(t)
+	withNftables(t, true)
+	core := &fakeNetworkCore{kinds: networkKinds()}
+	component := newNetworkComponent(1, core)
+	require.NotNil(t, component)
+	require.NotNil(t, component.applier)
+	proc := t.TempDir()
+	require.NoError(t, os.MkdirAll(proc+"/net/ipv4", 0o755))
+	component.kernel = &kernelfwd.Manager{Proc: proc, NFT: func(string, ...string) ([]byte, error) { return nil, nil }}
+	defer component.close()
+	require.NoError(t, component.apply(networkSnapshot(t, kernelForwardPlan(true))))
+	require.Len(t, core.applied, 1)
+	assert.Empty(t, core.applied[0].GetKernelForwards())
+	assert.NotEmpty(t, core.applied[0].GetIngresses())
+}
+
+// A NetworkOnly node (no cores at all, no nftables probing needed) has a
+// data plane with no controllers and the kernel-less network component: a
+// snapshot with a plan applies the kernel forwards through nft and nothing
+// else, without errors for the parts only a core runs.
+func TestNetworkOnlyNodeAppliesKernelForwards(t *testing.T) {
+	plane := newNetworkOnlyDataPlane(5, nil)
+	require.NotNil(t, plane.network)
+	assert.Empty(t, plane.controllers)
+	assert.Equal(t, "proxy-5", plane.network.device)
+	assert.Equal(t, "none", vCore.NewNone().Type())
+
+	var scripts []string
+	proc := t.TempDir()
+	require.NoError(t, os.MkdirAll(proc+"/net/ipv4", 0o755))
+	plane.network.kernel = &kernelfwd.Manager{Proc: proc, NFT: func(stdin string, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "-f -" {
+			scripts = append(scripts, stdin)
+		}
+		return nil, nil
+	}}
+	defer plane.network.close()
+
+	plan := kernelForwardPlan(true)
+	plan.DeviceRef = "proxy-5"
+	network.Stamp(plan, network.Generation{})
+	require.NoError(t, plane.ApplyConfig(context.Background(), networkSnapshot(t, plan)))
+	require.Len(t, scripts, 1)
+	assert.Contains(t, scripts[0], "dnat ip to 192.0.2.10:22222")
+	status := unsupportedParts(plan)
+	require.NotNil(t, status)
 }

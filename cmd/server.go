@@ -142,6 +142,9 @@ func runServer(path string, watchConfig bool) error {
 
 // startCore builds and starts the configured core.
 func startCore(c *conf.Conf) (vCore.Core, error) {
+	if networkOnly(c) {
+		return vCore.NewNone(), nil
+	}
 	core, err := vCore.NewForConfig(c.CoresConfig, len(c.NodeConfig))
 	if err != nil {
 		return nil, fmt.Errorf("build core: %w", err)
@@ -201,4 +204,18 @@ func tuneHostTCP() {
 	if err != nil {
 		log.WithError(err).Warn("tune host TCP")
 	}
+}
+
+// networkOnly tells whether every node is NetworkOnly and no core is
+// configured: the host runs no proxy kernel.
+func networkOnly(c *conf.Conf) bool {
+	if len(c.CoresConfig) > 0 || len(c.NodeConfig) == 0 {
+		return false
+	}
+	for i := range c.NodeConfig {
+		if !c.NodeConfig[i].ApiConfig.NetworkOnly {
+			return false
+		}
+	}
+	return true
 }

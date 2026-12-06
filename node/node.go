@@ -19,6 +19,7 @@ import (
 	vCore "github.com/AnixOps/anix-agent/v5/core"
 	"github.com/AnixOps/anix-agent/v5/forward"
 	"github.com/AnixOps/anix-agent/v5/plugin"
+	agentcontrol "github.com/AnixOps/anix-control/sdk/agentcontrol"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -135,11 +136,17 @@ func (n *Node) Start(nodes []conf.NodeConfig, core vCore.Core) error {
 				candidate.supervisor = controller.pluginSupervisor
 			}
 		}
-		dataPlane := newNodeDataPlane(nodeID, nodeControllers(n.controllers, controllerIdentities, nodeID, candidate.identity))
+		var dataPlane *nodeDataPlane
+		if candidate.apiConfig.NetworkOnly {
+			dataPlane = newNetworkOnlyDataPlane(nodeID, candidate.controller)
+			networkClaimed = true
+		} else {
+			dataPlane = newNodeDataPlane(nodeID, nodeControllers(n.controllers, controllerIdentities, nodeID, candidate.identity))
+		}
 		if n.forward != nil && nodeID == n.forwardNodeID {
 			dataPlane.forward = n.forward
 		}
-		if !networkClaimed {
+		if !networkClaimed && !candidate.apiConfig.NetworkOnly {
 			// The core runs one plan: the first node drives it.
 			dataPlane.network = newNetworkComponent(nodeID, core)
 			networkClaimed = dataPlane.network != nil
@@ -161,6 +168,19 @@ func (n *Node) Start(nodes []conf.NodeConfig, core vCore.Core) error {
 		}
 	}
 	return nil
+}
+
+// newNetworkOnlyDataPlane answers the data plane of a NetworkOnly node: it
+// has no controller to run (no inbounds, no users, no core), only the
+// network component that applies the plan's kernel forwards. The
+// controller stays the stream's operation handler.
+func newNetworkOnlyDataPlane(nodeID int, controller *Controller) *nodeDataPlane {
+	plane := newNodeDataPlane(nodeID, nil)
+	if controller != nil {
+		controller.stream = plane
+	}
+	plane.network = newKernelOnlyComponent(agentcontrol.AgentNode{Kind: agentcontrol.NodeKindProxy, ID: uint32(nodeID)}.String()) // #nosec G115 -- node IDs are uint32 on the wire.
+	return plane
 }
 
 // nodeControllers lists the controllers of a node that share its control
