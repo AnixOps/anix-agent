@@ -84,8 +84,8 @@ the file may be what the host's other forwarding relies on, and
 
 ## Host scan helpers
 
-Read-only helpers in `kernelfwd` for status reports (not wired into reports
-yet):
+Read-only helpers in `kernelfwd` that feed the status report (see "Reporting
+to the panel" below):
 
 - `(*Manager).ScanForeignDNAT()` and `ParseForeignDNAT(json)`: DNAT rules of
   tables other than `edge_nat` from `nft -j list ruleset` (table, family,
@@ -102,6 +102,24 @@ yet):
   most one second in all and answers `aliyun`, `tencent`, `huawei`, `baidu`,
   `volcengine`, `ucloud`, `jd`, `ksyun` or `""`. Providers that share
   `169.254.169.254` are told apart by the machine's DMI strings.
+
+## Reporting to the panel
+
+A host with nftables declares `DeviceCapabilities.kernel_forwards = true` in
+its Hello capability, with a core and in NetworkOnly mode alike. Each
+`NetworkStatus` of such a host also carries `host_firewall`:
+
+- `foreign_dnats`: `ScanForeignDNAT()` without the Agent's `edge_nat` table,
+  at most 256, a rule with a string over 255 bytes skipped;
+- `flush_ruleset_at_boot` and `boot_config_path` from `ScanBoot()` (the main
+  configuration file that was examined);
+- `table_restored_at_unix_ms` from `LastRestored()` (0 for never);
+- `cloud_provider` from `DetectCloudProvider()`, probed once per process.
+
+The ruleset and boot scan run at most once per 60 seconds (`hostFirewallEvery`
+in `node/hostfirewall.go`); reports in between reuse the last result. The
+result must pass `network.CheckHostFirewall`; when the ruleset cannot be read
+or the check fails, the field is left out and the status is sent without it.
 
 Documentation addresses (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`)
 are used in all examples and tests.

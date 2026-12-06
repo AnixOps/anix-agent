@@ -115,6 +115,9 @@ type networkComponent struct {
 	servers *anxserver.Manager
 	// kernel runs the plan's kernel forwards (nftables).
 	kernel *kernelfwd.Manager
+	// firewall reads the host's nftables for the status, nil when the host
+	// has none.
+	firewall *hostFirewallReader
 
 	mu         sync.Mutex
 	client     *agentapi.Client
@@ -145,7 +148,7 @@ func newNetworkComponent(nodeID int, core vCore.Core) *networkComponent {
 	for _, kind := range applier.NetworkKinds() {
 		kinds = append(kinds, proto.Clone(kind).(*networkv1.KindSupport))
 	}
-	caps := &networkv1.DeviceCapabilities{DeviceRef: device, Kinds: kinds}
+	caps := &networkv1.DeviceCapabilities{DeviceRef: device, Kinds: kinds, KernelForwards: nftablesAvailable()}
 	routes := networkRouting()
 	if routes != nil {
 		routes.First, routes.Last = network.RoutingRange(caps)
@@ -164,15 +167,17 @@ func newNetworkComponent(nodeID int, core vCore.Core) *networkComponent {
 	}
 	return &networkComponent{
 		device: device, applier: applier, caps: caps, routes: routes, servers: servers, kernel: &kernelfwd.Manager{},
-		wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
+		firewall: newHostFirewallReader(caps.GetKernelForwards()),
+		wake:     make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
 	}
 }
 
 // newKernelOnlyComponent answers the component of a device without a core.
 func newKernelOnlyComponent(device string) *networkComponent {
 	return &networkComponent{
-		device: device, caps: &networkv1.DeviceCapabilities{DeviceRef: device}, kernel: &kernelfwd.Manager{},
-		wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
+		device: device, caps: &networkv1.DeviceCapabilities{DeviceRef: device, KernelForwards: true}, kernel: &kernelfwd.Manager{},
+		firewall: newHostFirewallReader(true),
+		wake:     make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
 	}
 }
 
@@ -494,6 +499,9 @@ func (c *networkComponent) report(status *networkv1.NetworkStatus) {
 	if c.servers != nil && plan != nil {
 		status.Components = append(status.Components, c.servers.Status()...)
 		status.Components = hopIngressStates(plan, status.Components)
+	}
+	if c.firewall != nil {
+		status.HostFirewall = c.firewall.read(c.kernel)
 	}
 	status.PublicKeys = append(status.PublicKeys, keys...)
 	if len(status.GetInterfaces()) == 0 {
