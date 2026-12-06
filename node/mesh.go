@@ -633,10 +633,10 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 		}
 		// The kernel runs the network on default routing, without the
 		// custom paths it does not take.
-		if paths && !notGiven && hasPaths(network.Routing) && !held[network.ID] && !holdNow(network, nativeKeys) && !hasAlert(entry.Alerts, panel.MeshAlertPathsUnsupported) {
+		if paths && !notGiven && (hasPaths(network.Routing) || (network.WaypointRelay && network.Role != "access")) && !held[network.ID] && !holdNow(network, nativeKeys) && !hasAlert(entry.Alerts, panel.MeshAlertPathsUnsupported) {
 			entry.Alerts = append(entry.Alerts, panel.MeshAlert{
 				Code:   panel.MeshAlertPathsUnsupported,
-				Detail: "the kernel does not apply custom paths (mesh_paths), so it runs this network on default routing; update it",
+				Detail: "the kernel does not apply custom paths (mesh_paths), so it runs this network on default routing and does not serve as a waypoint; update it",
 			})
 		}
 		// A legacy network kept from the node's local configuration; or the
