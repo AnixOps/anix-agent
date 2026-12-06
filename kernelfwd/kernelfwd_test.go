@@ -42,12 +42,14 @@ func TestRender(t *testing.T) {
 		t.Fatal("R1 has an IPv6 target")
 	}
 	for _, want := range []string{
-		"meta l4proto { tcp, udp } th dport 20022 fib daddr type local dnat ip addr . port to jhash ip saddr mod 3 map { 0 : 203.0.113.1 . 30022, 1 : 203.0.113.1 . 30022, 2 : 203.0.113.2 . 30022 }",
-		"meta l4proto { tcp, udp } th dport 20022 fib daddr type local dnat ip6 to [2001:db8::1]:30022",
+		"meta l4proto { tcp, udp } th dport 20022 fib daddr type local ct mark set ct mark | 0x41580000 dnat ip addr . port to jhash ip saddr mod 3 map { 0 : 203.0.113.1 . 30022, 1 : 203.0.113.1 . 30022, 2 : 203.0.113.2 . 30022 }",
+		"meta l4proto { tcp, udp } th dport 20022 fib daddr type local ct mark set ct mark | 0x41580000 dnat ip6 to [2001:db8::1]:30022",
 		// The unhealthy target is left out; the listen address is matched.
-		"ip daddr 10.0.0.1 meta l4proto tcp th dport 443 fib daddr type local dnat ip to 198.51.100.9:8443",
-		"meta l4proto tcp ct status dnat ct original proto-dst 443 masquerade",
-		"ct original proto-dst 20022 ct direction reply counter name d_R1",
+		"ip daddr 10.0.0.1 meta l4proto tcp th dport 443 fib daddr type local ct mark set ct mark | 0x41580000 dnat ip to 198.51.100.9:8443",
+		"meta l4proto tcp ct status dnat ct mark & 0x41580000 == 0x41580000 ct original proto-dst 443 masquerade",
+		"meta l4proto tcp ct status dnat ct mark & 0x41580000 == 0x41580000 ct original proto-dst 443 ct direction original counter name u_R2",
+		"type nat hook prerouting priority -101; policy accept;",
+		"ct mark & 0x41580000 == 0x41580000 ct original proto-dst 20022 ct direction reply counter name d_R1",
 	} {
 		if !strings.Contains(rules, want) {
 			t.Errorf("missing %q in\n%s", want, rules)

@@ -9,11 +9,22 @@ port: connections to the port are rewritten in the kernel towards the targets.
 The Agent owns one table, `inet edge_nat`, and touches nothing else: it never
 flushes the ruleset and never edits `/etc/nftables.conf` or other tables.
 
-- Prerouting: DNAT with `fib daddr type local` towards the healthy targets
-  (one target, or a map for several; `round_robin`, `random`, `ip_hash`,
-  `failover`).
-- Postrouting: masquerade for `ct status dnat` of each forwarded port.
-- Forward chain: per-forward byte counters, kept across table replacements.
+- Prerouting (`type nat`, priority `-101`, which is `dstnat - 1`): DNAT with
+  `fib daddr type local` towards the healthy targets (one target, or a map for
+  several; `round_robin`, `random`, `ip_hash`, `failover`). The priority is one
+  before the usual `dstnat` of other tables, so the panel's rules run first and
+  win over an operator's own DNAT on the same port; that rule then never sees
+  the connection (a connection is NAT'd once).
+- Each DNAT rule first sets the conntrack mark `ct mark set ct mark |
+  0x41580000` (the bits are or-ed in, the operator's other mark bits are kept).
+  Masquerade and the counters match `ct mark & 0x41580000 == 0x41580000` as
+  well as the original port, so only connections our rules rewrote are
+  masqueraded and counted. A connection another table DNAT'd on the same port
+  keeps its client address and is not counted.
+- Postrouting: masquerade for `ct status dnat` with our mark, per forwarded
+  port.
+- Forward chain: per-forward byte counters (same mark and port match), kept
+  across table replacements.
 - The table is replaced whole with one `nft -f` (delete and create in the same
   transaction). A plan with no kernel forwards deletes it.
 - `net.ipv4.ip_forward` is set to 1. IPv6 forwarding is the operator's: an IPv6
@@ -79,7 +90,11 @@ yet):
 - `(*Manager).ScanForeignDNAT()` and `ParseForeignDNAT(json)`: DNAT rules of
   tables other than `edge_nat` from `nft -j list ruleset` (table, family,
   protocol, dport, target address and port; at most `MaxForeignDNAT` = 256;
-  rules it cannot read are skipped).
+  only rules in a `type nat hook prerouting` base chain whose expressions are
+  exactly an l4 protocol match, a destination port match (`==`, a port or a
+  set of ports), an optional counter and a `dnat` to an address are read; a
+  rule with any other expression (ip saddr/daddr, iifname, fib, ct, mark,
+  `!=`, ranges, maps, jumps) is skipped whole).
 - `ScanBoot()`: whether `/etc/nftables.conf` or
   `/etc/sysconfig/nftables.conf` (and the files they include, one level)
   contain `flush ruleset`, and `systemctl is-enabled nftables`.

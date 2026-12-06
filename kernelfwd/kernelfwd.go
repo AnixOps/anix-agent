@@ -33,6 +33,21 @@ import (
 const Table = "edge_nat"
 
 const (
+	// ctMark is the conntrack mark bits the Agent sets on the connections
+	// its own DNAT rules rewrote. Masquerade and the counters match only
+	// these, so a connection that another table (the operator's own DNAT)
+	// rewrote on the same port is neither masqueraded nor counted. The bits
+	// are or-ed into the connection's mark, other bits are left alone.
+	ctMark = "0x41580000"
+	// ourDNAT matches the connections the Agent's rules rewrote.
+	ourDNAT = "ct mark & " + ctMark + " == " + ctMark
+	// preroutingPriority is dstnat (-100) minus one: the Agent's rules run
+	// before the nat chains of other tables at the usual priority, so the
+	// rules of the panel win over the operator's own DNAT on the same port.
+	preroutingPriority = "-101"
+)
+
+const (
 	defaultInterval = 5 * time.Second
 	defaultTimeout  = 2 * time.Second
 	// maxEntries caps a balancing map (weights repeat a target).
@@ -581,14 +596,14 @@ func render(forwards []*networkv1.KernelForward, targets map[string][]*target) (
 			if !listen.IsUnspecified() {
 				match = family + " daddr " + listen.String() + " " + match
 			}
-			fmt.Fprintf(&pre, "\t\t%s dnat %s %s\n", match, family, dnatTo(family, forward.GetPolicy().GetBalance(), backends))
+			fmt.Fprintf(&pre, "\t\t%s ct mark set ct mark | %s dnat %s %s\n", match, ctMark, family, dnatTo(family, forward.GetPolicy().GetBalance(), backends))
 		}
-		original := l4 + " ct status dnat ct original proto-dst " + strconv.Itoa(int(port))
+		original := l4 + " ct status dnat " + ourDNAT + " ct original proto-dst " + strconv.Itoa(int(port))
 		fmt.Fprintf(&post, "\t\t%s masquerade\n", original)
 		fmt.Fprintf(&fwd, "\t\t%s ct direction original counter name %s\n", original, counterName("u", id))
 		fmt.Fprintf(&fwd, "\t\t%s ct direction reply counter name %s\n", original, counterName("d", id))
 	}
-	return "\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n" + pre.String() + "\t}\n" +
+	return "\tchain prerouting {\n\t\ttype nat hook prerouting priority " + preroutingPriority + "; policy accept;\n" + pre.String() + "\t}\n" +
 		"\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n" + post.String() + "\t}\n" +
 		"\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n" + fwd.String() + "\t}\n", v6
 }

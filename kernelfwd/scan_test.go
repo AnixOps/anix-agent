@@ -116,7 +116,7 @@ const natChains = `{"chain":{"family":"ip","table":"nat","name":"prerouting","ty
 
 const (
 	dportMatch = `{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":22}}`
-	dnatStmt     = `{"dnat":{"addr":"192.0.2.5","port":22}}`
+	dnatStmt   = `{"dnat":{"addr":"192.0.2.5","port":22}}`
 )
 
 // A rule that has a condition the parser does not carry must be skipped as a
