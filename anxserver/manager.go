@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -91,9 +92,9 @@ type Manager struct {
 	// the client certificate. Set it when Binary supports it
 	// (anxmtls.Supports with anxmtls.ServerMarker).
 	MTLS bool
-	// PrivateTargets: Binary takes --private-target (PrivateTargetsMarker).
-	// Without it the private targets of the plan are not passed on and
-	// stay refused.
+	// PrivateTargets: Binary takes private targets per link
+	// (User.private_targets; PrivateTargetsMarker). Without it the private
+	// targets of the plan are not passed on and stay refused.
 	PrivateTargets bool
 
 	mu      sync.Mutex
@@ -247,7 +248,24 @@ func (m *Manager) Apply(accepts []Accept) error {
 		}
 		s.want(group)
 	}
+	m.warnTargets(accepts)
 	return nil
+}
+
+// warnTargets says which private targets of accepts are not granted, once
+// per applied plan.
+func (m *Manager) warnTargets(accepts []Accept) {
+	unsupported := false
+	for _, accept := range accepts {
+		unsupported = unsupported || !m.PrivateTargets && len(accept.PrivateTargets) > 0
+		if len(accept.SkippedTargets) > 0 {
+			log.WithFields(log.Fields{"component": "anx-server", "transport": accept.Transport, "targets": accept.SkippedTargets}).
+				Warn("Private targets must be a host name or a private address with a port: these are not granted")
+		}
+	}
+	if unsupported {
+		log.WithField("component", "anx-server").Warn("This anx-server does not take private targets: the plan's private targets stay refused")
+	}
 }
 
 // Close stops every process.
@@ -306,7 +324,7 @@ type server struct {
 	launch   Launcher
 	connect  Connector
 	mtls     bool
-	// privateTargets: the binary takes --private-target.
+	// privateTargets: the binary takes private targets per link.
 	privateTargets bool
 
 	mu sync.Mutex
@@ -491,15 +509,6 @@ func (s *server) serve() error {
 		args = append(args, "--listen", jacket)
 	}
 	args = append(args, s.listener.args()...)
-	if targets := s.listener.PrivateTargets; targets != "" {
-		if !s.privateTargets {
-			s.logger().Warn("This anx-server does not take --private-target: the plan's private targets stay refused")
-		} else {
-			for _, target := range strings.Split(targets, ",") {
-				args = append(args, "--private-target", target)
-			}
-		}
-	}
 	process, err := s.launch(s.binary, args)
 	if err != nil {
 		return fmt.Errorf("start: %w", err)
@@ -557,10 +566,22 @@ func exited(process Process) error {
 type admitted struct {
 	key    []byte
 	userID []byte
+	// targets are the private targets granted to it.
+	targets []string
 }
 
-// admit makes the process admit exactly the wanted links. The first call
-// after a start retries until the process answers.
+// grants are the private targets to send for accept.
+func (s *server) grants(accept Accept) []string {
+	if !s.privateTargets {
+		return nil
+	}
+	return accept.PrivateTargets
+}
+
+// admit makes the process admit exactly the wanted links, each with its
+// private targets: a link whose targets alone changed is added again,
+// which replaces them. The first call after a start retries until the
+// process answers.
 func (s *server) admit(client anxmgmtpb.ManagementClient, current map[string]admitted, process Process, first bool) error {
 	s.mu.Lock()
 	wanted := s.wanted
@@ -569,11 +590,14 @@ func (s *server) admit(client anxmgmtpb.ManagementClient, current map[string]adm
 	var add []*anxmgmtpb.User
 	var adding []Accept
 	for _, accept := range wanted {
+		targets := s.grants(accept)
 		if have, ok := current[accept.LinkID]; ok && bytes.Equal(have.key, accept.LinkKey) {
 			keep[accept.LinkID] = true
-			continue
+			if slices.Equal(have.targets, targets) {
+				continue
+			}
 		}
-		add = append(add, &anxmgmtpb.User{UserKey: accept.LinkKey, ExternalId: accept.LinkID})
+		add = append(add, &anxmgmtpb.User{UserKey: accept.LinkKey, ExternalId: accept.LinkID, PrivateTargets: targets})
 		adding = append(adding, accept)
 	}
 	var remove [][]byte
@@ -609,7 +633,7 @@ func (s *server) admit(client anxmgmtpb.ManagementClient, current map[string]adm
 				return fmt.Errorf("add links: %d user ids for %d links", len(ids), len(adding))
 			}
 			for i, accept := range adding {
-				current[accept.LinkID] = admitted{key: accept.LinkKey, userID: ids[i]}
+				current[accept.LinkID] = admitted{key: accept.LinkKey, userID: ids[i], targets: s.grants(accept)}
 			}
 			return nil
 		}

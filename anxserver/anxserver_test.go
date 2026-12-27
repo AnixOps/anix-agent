@@ -157,10 +157,14 @@ type fakeHost struct {
 	mu        sync.Mutex
 	processes []*fakeProcess
 	users     map[string]string // user id -> link id
-	relays    map[string]bool   // relay links held
-	routes    map[string]string // admitted link -> relay link
-	dials     []string          // reverse dials as id=addr
-	next      int
+	// targets are the private targets last sent per link; removed counts
+	// the users removed.
+	targets map[string][]string
+	removed int
+	relays  map[string]bool   // relay links held
+	routes  map[string]string // admitted link -> relay link
+	dials   []string          // reverse dials as id=addr
+	next    int
 	// unready fails the next AddUsers calls, as a process still starting.
 	unready int
 	// creds are the credentials each connect got.
@@ -173,6 +177,7 @@ func (h *fakeHost) launch(binary string, args []string) (Process, error) {
 	process := &fakeProcess{args: append([]string{binary}, args...), done: make(chan struct{})}
 	h.processes = append(h.processes, process)
 	h.users, h.relays, h.routes, h.dials = map[string]string{}, map[string]bool{}, map[string]string{}, nil
+	h.targets = map[string][]string{}
 	return process, nil
 }
 
@@ -192,9 +197,19 @@ func (h *fakeHost) AddUsers(_ context.Context, in *anxmgmtpb.AddUsersRequest, _ 
 	}
 	answer := &anxmgmtpb.AddUsersResponse{}
 	for _, user := range in.GetUsers() {
-		h.next++
-		id := []byte{byte(h.next)}
+		// A link added again keeps its user id, as the key makes it.
+		var id []byte
+		for have, link := range h.users {
+			if link == user.GetExternalId() {
+				id = []byte(have)
+			}
+		}
+		if id == nil {
+			h.next++
+			id = []byte{byte(h.next)}
+		}
 		h.users[string(id)] = user.GetExternalId()
+		h.targets[user.GetExternalId()] = user.GetPrivateTargets()
 		answer.UserIds = append(answer.UserIds, id)
 	}
 	return answer, nil
@@ -216,7 +231,9 @@ func (h *fakeHost) RemoveUsers(_ context.Context, in *anxmgmtpb.RemoveUsersReque
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, id := range in.GetUserIds() {
+		delete(h.targets, h.users[string(id)])
 		delete(h.users, string(id))
+		h.removed++
 	}
 	return &anxmgmtpb.RemoveUsersResponse{Removed: uint32(len(in.GetUserIds()))}, nil
 }
@@ -295,6 +312,18 @@ func (h *fakeHost) relayed() (map[string]string, []string) {
 	}
 	sort.Strings(links)
 	return maps.Clone(h.routes), links
+}
+
+func (h *fakeHost) granted() map[string][]string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return maps.Clone(h.targets)
+}
+
+func (h *fakeHost) removals() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.removed
 }
 
 func (h *fakeHost) links() []string {
@@ -691,39 +720,82 @@ func TestReverseA2KeyIsACopyThatStays(t *testing.T) {
 	assert.Equal(t, server, reverse)
 }
 
-// The plan's private targets of a transport reach its process as
-// --private-target, the union of its transports' and once each; a changed
-// set restarts the process. An anx-server without the flag gets none.
+// The plan's private targets of a transport are granted to its link alone,
+// on the running process; a restarted process is granted them again. An
+// anx-server that does not take them gets none.
 func TestManagerPrivateTargets(t *testing.T) {
 	plan := acceptPlan()
-	plan.Forwarding[0].PrivateTargets = []*networkv1.Endpoint{{Address: "192.168.40.70", Port: 25565}, {Address: "fd00::7", Port: 22}}
+	plan.Forwarding[0].PrivateTargets = []*networkv1.Endpoint{
+		{Address: "fd00::7", Port: 22}, {Address: "192.168.40.70", Port: 25565}, {Address: "::ffff:192.168.40.70", Port: 25565},
+	}
 	accepts, err := Accepts(plan)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"192.168.40.70:25565", "[fd00::7]:22"}, accepts[0].PrivateTargets)
+	granted := []string{"192.168.40.70:25565", "[fd00::7]:22"}
+	assert.Equal(t, granted, accepts[0].PrivateTargets)
 	assert.Empty(t, accepts[1].PrivateTargets)
+
+	// Both links share one listener.
+	shared := accepts[1]
+	shared.Sources, shared.QUIC, shared.FakeTCP = accepts[0].Sources, accepts[0].QUIC, accepts[0].FakeTCP
+	both := []Accept{accepts[0], shared}
 
 	host := &fakeHost{}
 	m := newManager(t, host)
-	require.NoError(t, m.Apply(accepts[:1]))
-	applied(t, m, "tr-a")
-	assert.NotContains(t, strings.Join(host.last().args, " "), "--private-target", "this anx-server does not take it")
+	m.PrivateTargets = true
+	want := func(targets map[string][]string) {
+		t.Helper()
+		require.Eventually(t, func() bool { return assert.ObjectsAreEqual(targets, host.granted()) }, 2*time.Second, 5*time.Millisecond)
+	}
+	require.NoError(t, m.Apply(both))
+	applied(t, m, "tr-a", "tr-b")
+	want(map[string][]string{"tr-a": granted, "tr-b": nil})
+	assert.Equal(t, 1, host.started())
+	assert.NotContains(t, strings.Join(host.last().args, " "), "--private-target")
+	assert.NotContains(t, strings.Join(host.last().args, " "), "--allow-private-target")
+
+	changed := accepts[0]
+	changed.PrivateTargets = []string{"192.168.40.71:25565"}
+	require.NoError(t, m.Apply([]Accept{changed, shared}))
+	want(map[string][]string{"tr-a": {"192.168.40.71:25565"}, "tr-b": nil})
+
+	changed.PrivateTargets = nil
+	require.NoError(t, m.Apply([]Accept{changed, shared}))
+	want(map[string][]string{"tr-a": nil, "tr-b": nil})
+	assert.Equal(t, 1, host.started(), "no restart for targets")
+	assert.Zero(t, host.removals(), "the link stays")
+
+	require.NoError(t, m.Apply(both))
+	want(map[string][]string{"tr-a": granted, "tr-b": nil})
+	host.last().Stop()
+	require.Eventually(t, func() bool { return host.started() == 2 }, 2*time.Second, 5*time.Millisecond)
+	want(map[string][]string{"tr-a": granted, "tr-b": nil})
 
 	m.Close()
 	host = &fakeHost{}
 	m = newManager(t, host)
-	m.PrivateTargets = true
-	shared := accepts[1]
-	shared.Sources, shared.QUIC, shared.FakeTCP = accepts[0].Sources, accepts[0].QUIC, accepts[0].FakeTCP
-	shared.PrivateTargets = []string{"192.168.40.70:25565"}
-	require.NoError(t, m.Apply([]Accept{accepts[0], shared}))
+	require.NoError(t, m.Apply(both))
 	applied(t, m, "tr-a", "tr-b")
-	assert.Contains(t, strings.Join(host.last().args, " "), "--private-target 192.168.40.70:25565 --private-target [fd00::7]:22")
-	assert.Equal(t, 1, host.started())
+	want(map[string][]string{"tr-a": nil, "tr-b": nil})
+}
 
-	require.NoError(t, m.Apply([]Accept{shared}))
-	require.Eventually(t, func() bool { return host.started() == 2 }, 2*time.Second, 5*time.Millisecond)
-	applied(t, m, "tr-b")
-	args := strings.Join(host.last().args, " ")
-	assert.Contains(t, args, "--private-target 192.168.40.70:25565")
-	assert.NotContains(t, args, "fd00::7")
+// Targets anx-server would not take are left out, so that the others still
+// reach it.
+func TestAcceptsSkipsTargets(t *testing.T) {
+	plan := acceptPlan()
+	for _, target := range []struct {
+		address string
+		port    uint32
+	}{
+		{"192.168.40.70", 25565}, {"100.64.0.9", 80}, {"db.internal", 5432},
+		{"198.51.100.7", 80}, {"127.0.0.1", 80}, {"169.254.169.254", 80}, {"0.0.0.0", 80}, {"224.0.0.1", 80},
+		{"100.100.100.200", 80}, {"fd00:ec2::254", 80}, {"fe80::1", 80}, {"::1", 80},
+		{"10.0.0.1", 0}, {"10.0.0.1", 65536}, {"a..b", 80}, {"under_score", 80},
+	} {
+		plan.Forwarding[0].PrivateTargets = append(plan.Forwarding[0].PrivateTargets,
+			&networkv1.Endpoint{Address: target.address, Port: target.port})
+	}
+	accepts, err := Accepts(plan)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"100.64.0.9:80", "192.168.40.70:25565", "db.internal:5432"}, accepts[0].PrivateTargets)
+	assert.Len(t, accepts[0].SkippedTargets, 13)
 }

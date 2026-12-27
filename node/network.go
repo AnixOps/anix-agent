@@ -80,8 +80,8 @@ var networkServers = func() *anxserver.Manager {
 		Buffers: func() error { return anxserver.RaiseSocketBuffers("/proc/sys") },
 		// Releases that know --mgmt-tls-* get an mTLS management API.
 		MTLS: anxmtls.Supports(path, anxmtls.ServerMarker),
-		// Releases that know --private-target reach the plan's private
-		// targets.
+		// Releases that know --private-target also take private targets
+		// per link, which is how the plan's are granted.
 		PrivateTargets: anxmtls.Supports(path, anxmtls.PrivateTargetsMarker),
 	}
 }

@@ -64,9 +64,56 @@ type Accept struct {
 	// the egress keeps them toward ReverseDial, a relay hop accepts them on
 	// ReverseListen.
 	ReverseQUIC, ReverseFakeTCP bool
-	// PrivateTargets are the host:port targets accepted traffic may reach
-	// although they are private (Forwarding.private_targets).
-	PrivateTargets []string
+	// PrivateTargets are the host:port targets this link is granted
+	// although they are private (Forwarding.private_targets), sorted and
+	// once each. SkippedTargets are those of the plan that are not passed
+	// on (grantTarget).
+	PrivateTargets, SkippedTargets []string
+}
+
+// sharedNet is the carrier-grade NAT range (RFC 6598).
+var sharedNet = netip.MustParsePrefix("100.64.0.0/10")
+
+// metadataAddrs are addresses in those ranges that are never granted.
+var metadataAddrs = []netip.Addr{netip.MustParseAddr("100.100.100.200"), netip.MustParseAddr("fd00:ec2::254")}
+
+// grantTarget answers host:port as a private target to grant: a host name,
+// or a private (RFC 1918, ULA) or 100.64.0.0/10 address that is not a
+// metadata one, with a port. anx-server refuses a whole AddUsers call over
+// a target it does not take, so others must not reach it.
+func grantTarget(host string, port uint32) (string, bool) {
+	if port < 1 || port > 65535 {
+		return "", false
+	}
+	if address, err := netip.ParseAddr(host); err == nil {
+		if address.Zone() != "" {
+			return "", false
+		}
+		address = address.Unmap()
+		if !(address.IsPrivate() || sharedNet.Contains(address)) || slices.Contains(metadataAddrs, address) {
+			return "", false
+		}
+		host = address.String()
+	} else if !hostName(host) {
+		return "", false
+	}
+	return net.JoinHostPort(host, strconv.FormatUint(uint64(port), 10)), true
+}
+
+// hostName reports whether name is made of non-empty labels of ASCII
+// letters, digits and hyphens.
+func hostName(name string) bool {
+	if len(name) > 255 {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" || strings.ContainsFunc(label, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-')
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 // ReverseCarriers answers whether a reverse transport's carrier order
@@ -168,8 +215,15 @@ func Accepts(plan *networkv1.NetworkPlan) ([]Accept, error) {
 				accept.Sources = append(accept.Sources, address.Unmap())
 			}
 			for _, target := range forwarding.GetPrivateTargets() {
-				accept.PrivateTargets = append(accept.PrivateTargets, net.JoinHostPort(target.GetAddress(), strconv.FormatUint(uint64(target.GetPort()), 10)))
+				if granted, ok := grantTarget(target.GetAddress(), target.GetPort()); ok {
+					accept.PrivateTargets = append(accept.PrivateTargets, granted)
+				} else {
+					accept.SkippedTargets = append(accept.SkippedTargets,
+						net.JoinHostPort(target.GetAddress(), strconv.FormatUint(uint64(target.GetPort()), 10)))
+				}
 			}
+			slices.Sort(accept.PrivateTargets)
+			accept.PrivateTargets = slices.Compact(accept.PrivateTargets)
 		}
 		accepts = append(accepts, accept)
 	}
@@ -239,9 +293,6 @@ type listener struct {
 	// ReverseQUIC / ReverseFakeTCP: the quic / faketcp dial-backs, accepted
 	// on ReverseListen or, with no ReverseListen, dialed by the egress.
 	ReverseQUIC, ReverseFakeTCP bool
-	// PrivateTargets are its transports' private targets, sorted and
-	// comma-joined (--private-target each): a change restarts the process.
-	PrivateTargets string
 }
 
 func (a Accept) listener() listener {
@@ -369,15 +420,5 @@ func group(accepts []Accept) (map[listener][]Accept, error) {
 			owners[address] = l
 		}
 	}
-	out := make(map[listener][]Accept, len(groups))
-	for l, accepts := range groups {
-		var targets []string
-		for _, accept := range accepts {
-			targets = append(targets, accept.PrivateTargets...)
-		}
-		sort.Strings(targets)
-		l.PrivateTargets = strings.Join(slices.Compact(targets), ",")
-		out[l] = accepts
-	}
-	return out, nil
+	return groups, nil
 }
