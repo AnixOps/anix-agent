@@ -67,7 +67,7 @@ jobs:
         if: github.ref_type == 'tag'
         uses: actions/setup-go@v5
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
 
       - name: Set up protoc
         if: github.ref_type == 'tag'
@@ -125,7 +125,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
 
       - name: Download dependencies
         run: go mod download
