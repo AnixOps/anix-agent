@@ -32,14 +32,14 @@ Jobs (names matter: branch protection and other workflows refer to
    `python3 scripts/check_release_version.py --self-test`,
    `python3 scripts/check_release_assets.py --self-test` and
    `python3 scripts/check_release_assets.py workflow --file .github/workflows/release.yml`.
-   On tags only: Go 1.26.11, protoc 29.2 (`arduino/setup-protoc@v3`),
+   On tags only: Go 1.26.12, protoc 29.2 (`arduino/setup-protoc@v3`),
    `protoc-gen-go@v1.36.11` and `protoc-gen-go-grpc@v1.6.1`, regenerate
    `api/anxmgmt` with `bash api/anxmgmt/gen.sh` and fail on any diff or
    untracked file there, `go mod download`, fail on gofmt differences of
    tracked Go files, then `GOEXPERIMENT=jsonv2 GOWORK=off go test ./... -count=1`.
 3. `build` named `build (<asset>)`, needs `test`, matrix linux/amd64 →
    `linux-64` and linux/arm64 → `linux-arm64-v8a`, `CGO_ENABLED=0`, not
-   fail-fast: run `bash scripts/check_release_build_policy.sh`; Go 1.26.11;
+   fail-fast: run `bash scripts/check_release_build_policy.sh`; Go 1.26.12;
    `go mod download`; version = tag name on tags, else the commit SHA;
    build `build_assets/anix-agent` with `GOEXPERIMENT=jsonv2`, tags
    `anixcore`, `-trimpath -buildvcs=false`, ldflags
