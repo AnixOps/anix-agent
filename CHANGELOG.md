@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Security
+
+- Build with Go 1.26.12 and `golang.org/x/net` v0.64.0, which fix known
+  vulnerabilities in the HTTP/2 and header handling code (GO-2026-7049,
+  GO-2026-7051, GO-2026-7052), and `go-jose` v4.1.5 (GO-2026-6812,
+  GO-2026-6813).
+
 ### Added
 
 - Kernel forwards: a host that runs only the Agent (no core with the network
