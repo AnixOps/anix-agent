@@ -51,7 +51,8 @@ const validity = 10 * 365 * 24 * time.Hour
 var (
 	ServerMarker = []byte("--mgmt-tls-cert")
 	NodeMarker   = []byte("mgmt_insecure_public")
-	// PrivateTargetsMarker is in an anx-server that takes --private-target.
+	// PrivateTargetsMarker is in an anx-server that takes --private-target,
+	// which also takes private targets per link (User.private_targets).
 	PrivateTargetsMarker = []byte("--private-target")
 )
 

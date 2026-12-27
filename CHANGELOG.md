@@ -37,6 +37,17 @@
 - Mesh: retry a failed forwarding withdrawal during a hold while its Control
   configuration is still current on the authenticated stream.
 
+### Changed
+
+- Network plans: private targets are granted per link. The anx-server that
+  accepts a transport gets its `Forwarding.private_targets` on that link's
+  user (`private_targets` of `AddUsers`), no longer as process flags, and a
+  changed set is sent again without restarting the process. A target that is
+  not a host name or a private (RFC 1918, ULA, 100.64.0.0/10) address with a
+  port is left out with a warning. An anx-server binary that does not take
+  them gets none and logs a warning. `contracts/anx` and the management
+  client are resynced.
+
 ## 5.0.14 - 2026-11-29
 
 ### Added
