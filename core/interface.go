@@ -139,3 +139,22 @@ type MeshApplier interface {
 	// it went to Control or can never go.
 	DoneMeshRegionRequest(ctx context.Context, id string) error
 }
+
+// MeshNativeApplier is an optional extension of the mesh core: the native
+// protocol of managed networks. Requests, certificates and graph data pass
+// through unread. networkID is that of the network's native section.
+type MeshNativeApplier interface {
+	// MeshNativeSupported tells whether the running kernel takes it.
+	MeshNativeSupported() bool
+	// MeshNativeRequest answers the kernel's signed enrollment or renewal
+	// request.
+	MeshNativeRequest(ctx context.Context, parameters panel.MeshNativeParameters) ([]byte, error)
+	// MeshNativeCertificate hands the kernel a certificate; a certificate
+	// the kernel does not accept answers ErrMeshNativeRefused.
+	MeshNativeCertificate(ctx context.Context, networkID string, certificate []byte) (panel.MeshNativeDelivery, error)
+	// MeshNativeGraph answers what the kernel holds and misses.
+	MeshNativeGraph(ctx context.Context, networkID string) (panel.MeshNativeGraph, error)
+	// MeshNativeDeliverGraph hands the kernel a manifest or pages (one of
+	// the two, at most MeshNativePagesMax pages).
+	MeshNativeDeliverGraph(ctx context.Context, networkID string, manifest []byte, pages [][]byte) (panel.MeshNativeGraph, error)
+}

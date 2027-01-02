@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.26.12
 
 require (
-	github.com/AnixOps/anix-control/sdk v0.0.0-20261206002757-30c38ea34495
+	github.com/AnixOps/anix-control/sdk v0.0.0-20270102142627-41184efa91e7
 	github.com/fsnotify/fsnotify v1.9.0
 	github.com/go-acme/lego/v4 v4.25.2
 	github.com/godbus/dbus/v5 v5.1.1-0.20230522191255-76236955d466

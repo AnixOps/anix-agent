@@ -25,6 +25,8 @@ var (
 	// ErrMeshUnsupported answers mesh networks for a kernel without the
 	// mesh.
 	ErrMeshUnsupported = errors.New("the kernel of this Agent has no intranet mesh; update it")
+	// ErrMeshNativeRefused answers a certificate the kernel does not accept.
+	ErrMeshNativeRefused = errors.New("the kernel refused the certificate")
 )
 
 // namedCore is a configured core and its name (Name, else Type).
@@ -405,4 +407,45 @@ func (s *Selector) NetworkStatus() (*networkv1.NetworkStatus, error) {
 		return a.NetworkStatus()
 	}
 	return nil, ErrNetworkUnsupported
+}
+
+// MeshNativePagesMax bounds one MeshNativeDeliverGraph.
+const MeshNativePagesMax = 64
+
+// MeshNativeSupported implements MeshNativeApplier.
+func (s *Selector) MeshNativeSupported() bool {
+	a, ok := first[MeshNativeApplier](s)
+	return ok && a.MeshNativeSupported()
+}
+
+// MeshNativeRequest implements MeshNativeApplier.
+func (s *Selector) MeshNativeRequest(ctx context.Context, parameters panel.MeshNativeParameters) ([]byte, error) {
+	if a, ok := first[MeshNativeApplier](s); ok {
+		return a.MeshNativeRequest(ctx, parameters)
+	}
+	return nil, ErrMeshUnsupported
+}
+
+// MeshNativeCertificate implements MeshNativeApplier.
+func (s *Selector) MeshNativeCertificate(ctx context.Context, networkID string, certificate []byte) (panel.MeshNativeDelivery, error) {
+	if a, ok := first[MeshNativeApplier](s); ok {
+		return a.MeshNativeCertificate(ctx, networkID, certificate)
+	}
+	return panel.MeshNativeDelivery{}, ErrMeshUnsupported
+}
+
+// MeshNativeGraph implements MeshNativeApplier.
+func (s *Selector) MeshNativeGraph(ctx context.Context, networkID string) (panel.MeshNativeGraph, error) {
+	if a, ok := first[MeshNativeApplier](s); ok {
+		return a.MeshNativeGraph(ctx, networkID)
+	}
+	return panel.MeshNativeGraph{}, ErrMeshUnsupported
+}
+
+// MeshNativeDeliverGraph implements MeshNativeApplier.
+func (s *Selector) MeshNativeDeliverGraph(ctx context.Context, networkID string, manifest []byte, pages [][]byte) (panel.MeshNativeGraph, error) {
+	if a, ok := first[MeshNativeApplier](s); ok {
+		return a.MeshNativeDeliverGraph(ctx, networkID, manifest, pages)
+	}
+	return panel.MeshNativeGraph{}, ErrMeshUnsupported
 }

@@ -148,7 +148,7 @@ func (c *meshComponent) mergeLegacy(panelNetworks []panel.MeshNetwork) legacyPla
 	}
 	for _, item := range items {
 		same, named := byName[item.Name]
-		if named && same.Kind == panel.MeshKindLegacy && !holdNow(same, nativeKeys) {
+		if named && same.Kind == panel.MeshKindLegacy && !holdNow(same, nativeKeys, false) {
 			plan.replaced[item.Name] = same.ID
 			continue
 		}

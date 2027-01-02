@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- Mesh: the Agent relays the native protocol settings of managed networks,
+  enrollment and renewal of their certificates and their network graphs
+  between Control (`mesh-native.v1`) and a kernel that lists
+  `mesh_native_protocol_v1`, and reports the kernel's `native` status. Other
+  kernels get the same configuration as before; an active network is not
+  applied on them (alert `native_unsupported`).
+
 ## 5.0.15 - 2026-12-27
 
 ### Security

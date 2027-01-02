@@ -158,6 +158,16 @@ Agent 自己给出的告警码：`unsupported`（内核没有组网）、`takeov
 - 节点不在任何地区（配置没有成员 `mesh`，或成员没有网络）时不上报：面板会按 `not_assigned` 拒绝。
 - 状态里 `peers[].address` 由面板用来刷新设备地址的最近使用时间（R29），Agent 照内核原样上报。
 
+## 原生协议 `native`
+
+接口以 anix-control `docs/design/mesh-regions/agent-contract.md` 第 7 节为准。Agent 只在两端之间转交，不解析证书、请求与网络图，也不接触私钥。
+
+- 会话协商 `mesh-native.v1`；`mesh.status` 的 `features` 列出 `mesh_native`，内核能力 `mesh_native_protocol_v1` 经 `kernel_features` 转报。
+- 受管网络项的 `native` 节只交给列出该能力的内核；其他内核得到的配置不变。例外：`state` 为 `active` 而内核未列出能力时，该网络不交给内核，告警 `native_unsupported`。
+- `preparing` 与 `active` 的网络：Agent 经 `AgentMeshNative` 取入网参数、提交内核生成的请求、取证书交给内核；首次见到一张证书时起，到其到期时间过半时续签（时间记录在状态目录 `mesh/native.json`）。
+- 网络图：订阅新图提示，另每 10 分钟（±20%）读一次头；每 10 秒向内核询问所缺内容，按需取清单与页（内核重启后据此补交），失败退避。
+- `mesh.status` 网络项带内核的 `native`；Control 拒绝签发时 `failure.code` 为 `certificate_refused`，`detail` 为 Control 的错误码。与 `native.failure.code` 同名的告警不重复列出。
+
 ## 上报：`mesh.region_request`
 
 每次发出 `mesh.status` 后，Agent 把内核保留的地区申请逐条发送为 PackageReport：`plugin_id` `mesh`，`kind` `mesh.region_request`，
