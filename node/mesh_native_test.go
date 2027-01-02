@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -99,6 +101,8 @@ type fakeNativeControl struct {
 	certificate []byte
 	refuse      error
 	head        []byte
+	headErr     error
+	headCalls   int
 	pageCalls   int
 }
 
@@ -114,7 +118,10 @@ func (f *fakeNativeControl) Certificate(context.Context, string) ([]byte, error)
 	return f.certificate, nil
 }
 
-func (f *fakeNativeControl) GraphHead(context.Context, string) ([]byte, error) { return f.head, nil }
+func (f *fakeNativeControl) GraphHead(context.Context, string) ([]byte, error) {
+	f.headCalls++
+	return f.head, f.headErr
+}
 
 func (f *fakeNativeControl) GraphManifest(context.Context, string) ([]byte, error) {
 	return []byte(hex.EncodeToString(f.head[8:])), nil
@@ -230,5 +237,82 @@ func TestMeshNativeHoldsAnActiveNetworkFromAKernelWithoutIt(t *testing.T) {
 	component.relay.step(context.Background())
 	if kernel.requests != 0 {
 		t.Fatal("relayed for a held network")
+	}
+}
+
+// The renewal time stands when it cannot be recorded, and one that a wrong
+// clock put past the end is not used.
+func TestMeshNativeRenewalTime(t *testing.T) {
+	component, _, _, now := testNativeRelay(t, "active", true)
+	relay, network := component.relay, &meshNativeNetwork{}
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	relay.renewPath = filepath.Join(file, "native.json")
+	end := now.Add(100 * time.Hour)
+	want := now.Add(50 * time.Hour)
+	for range 3 {
+		if at := relay.renewAt(network, nativeNetworkID, 1, end); !at.Equal(want) {
+			t.Fatalf("renewal moved: %v, want %v", at, want)
+		}
+		*now = now.Add(20 * time.Hour)
+	}
+
+	relay.renewPath = filepath.Join(t.TempDir(), "native.json")
+	record := `{"` + nativeNetworkID + `":{"generation":1,"renew_at":` + strconv.FormatInt(end.Unix()+1, 10) + `}}`
+	if err := os.WriteFile(relay.renewPath, []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if at := relay.renewAt(&meshNativeNetwork{}, nativeNetworkID, 1, end); !at.Before(end) {
+		t.Fatalf("renewal after the end: %v", at)
+	}
+}
+
+// A head Control does not give is asked for less and less often.
+func TestMeshNativeHeadBacksOff(t *testing.T) {
+	component, _, control, now := testNativeRelay(t, "preparing", true)
+	control.headErr = errors.New("not found")
+	for range 360 { // an hour
+		component.relay.step(context.Background())
+		*now = now.Add(meshNativeStep)
+	}
+	if control.headCalls < 5 || control.headCalls > 20 {
+		t.Fatalf("head calls in an hour: %d", control.headCalls)
+	}
+}
+
+// A refusal that waits for the next configuration ends with an unchanged one
+// too (a new session delivers it), after the wait.
+func TestMeshNativeGoesOnAfterAnUnchangedConfiguration(t *testing.T) {
+	component, kernel, control, now := testNativeRelay(t, "preparing", true)
+	relay, ctx := component.relay, context.Background()
+	control.refuse = &agentapi.ControlError{Code: agentcontrol.ErrorCodeMeshNotFound, Err: errors.New("refused")}
+	relay.step(ctx)
+	*now = now.Add(time.Hour)
+	relay.step(ctx)
+	if kernel.requests != 1 {
+		t.Fatalf("requests while stopped: %d", kernel.requests)
+	}
+	control.refuse = nil
+	if err := component.apply(meshSnapshot(strings.Replace(nativeMeshMember, "STATE", "preparing", 1))); err != nil {
+		t.Fatal(err)
+	}
+	relay.step(ctx)
+	if kernel.requests != 2 {
+		t.Fatalf("requests after the configuration: %d", kernel.requests)
+	}
+}
+
+// A configuration the kernel refused leaves its networks running: they still
+// get their certificates.
+func TestMeshNativeGoesOnAfterARefusedConfiguration(t *testing.T) {
+	component, kernel, _, _ := testNativeRelay(t, "active", true)
+	component.mu.Lock()
+	component.err = errors.New("the kernel refused the configuration")
+	component.mu.Unlock()
+	component.relay.step(context.Background())
+	if kernel.requests != 1 {
+		t.Fatalf("requests: %d", kernel.requests)
 	}
 }

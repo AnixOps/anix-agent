@@ -69,7 +69,8 @@ type meshNativeNetwork struct {
 	head   []byte    // the latest graph head known
 	headAt time.Time // next read of the head
 	hinted bool      // a new head arrived
-	reset  bool      // a new configuration arrived
+	reset  bool      // a changed configuration arrived
+	again  bool      // a configuration arrived, perhaps the same one
 	// refused is Control's code for refusing a certificate, "" for none.
 	refused string
 
@@ -79,6 +80,7 @@ type meshNativeNetwork struct {
 	pages        map[string][]byte
 	graphAt      time.Time // not before
 	graphFails   int
+	headFails    int
 
 	// Certificate.
 	certAt      time.Time // not before
@@ -89,6 +91,7 @@ type meshNativeNetwork struct {
 	submittedAt time.Time // zero: no request is waiting
 	heldBefore  uint64    // the generation held when it was submitted
 	stopped     bool      // Control said to wait for the next configuration
+	renewal     meshNativeRenewal
 }
 
 type meshNativeRelay struct {
@@ -159,24 +162,28 @@ func (r *meshNativeRelay) signal() {
 	}
 }
 
-// configChanged ends every wait for a new configuration.
-func (r *meshNativeRelay) configChanged() {
+// configDelivered lets a certificate request Control stopped go on, when it
+// is due. A changed configuration ends every other wait too.
+func (r *meshNativeRelay) configDelivered(changed bool) {
 	r.mu.Lock()
 	for _, network := range r.networks {
-		network.reset = true
+		network.again = true
+		network.reset = network.reset || changed
 	}
 	r.mu.Unlock()
 	r.signal()
 }
 
-// targets are the networks to carry the protocol for, network_id to id.
+// targets are the networks to carry the protocol for, network_id to id. A
+// configuration the kernel refused does not end it: the networks it still
+// runs need their certificates and graphs.
 func (r *meshNativeRelay) targets() map[string]string {
 	c := r.component
 	c.mu.Lock()
-	member, err, held, dropped := c.member, c.err, c.held, c.dropped
+	member, held, dropped := c.member, c.held, c.dropped
 	c.mu.Unlock()
 	targets := map[string]string{}
-	if member == nil || err != nil || !r.kernel.MeshNativeSupported() {
+	if member == nil || !r.kernel.MeshNativeSupported() {
 		return targets
 	}
 	for _, network := range member.Networks {
@@ -225,10 +232,19 @@ func (r *meshNativeRelay) step(ctx context.Context) {
 		statuses[network.ID] = network.Native
 	}
 	for networkID, id := range targets {
+		if len(statuses[id]) == 0 {
+			continue // the kernel does not have it
+		}
 		r.mu.Lock()
 		network := r.networks[networkID]
+		if network.again {
+			network.again, network.stopped = false, false
+		}
 		if network.reset {
-			network.reset, network.stopped, network.certAt, network.graphAt = false, false, time.Time{}, time.Time{}
+			network.reset, network.certAt, network.graphAt = false, time.Time{}, time.Time{}
+			if network.headFails > 0 {
+				network.headFails, network.headAt = 0, time.Time{}
+			}
 		}
 		if network.stopWatch == nil {
 			watchCtx, stop := context.WithCancel(r.ctx)
@@ -267,6 +283,12 @@ func (r *meshNativeRelay) watch(ctx context.Context, networkID string) {
 			return
 		case <-time.After(jittered(wait)):
 		}
+		if errors.Is(err, agentapi.ErrSessionGone) {
+			// Nothing was asked; follow the graphs soon after the session
+			// is back.
+			wait = meshNativeStep
+			continue
+		}
 		wait = min(wait*2, meshNativePoll)
 	}
 }
@@ -300,7 +322,10 @@ func (r *meshNativeRelay) graph(ctx context.Context, control meshNativeControl, 
 		// Without an answer (no graph yet, or Control is away) what was
 		// fetched before can still go to the kernel.
 		if err != nil || len(read) != meshNativeHeadLen {
-			read, next = nil, now.Add(backoff(1))
+			network.headFails++
+			read, next = nil, now.Add(backoff(network.headFails))
+		} else {
+			network.headFails = 0
 		}
 		r.mu.Lock()
 		if read != nil {
@@ -430,7 +455,7 @@ func (r *meshNativeRelay) certificate(ctx context.Context, control meshNativeCon
 	var renew, expired bool
 	if certificate := report.Certificate; certificate != nil {
 		held = certificate.Generation
-		renew = !now.Before(r.renewAt(networkID, held, time.Unix(certificate.NotAfter, 0)))
+		renew = !now.Before(r.renewAt(network, networkID, held, time.Unix(certificate.NotAfter, 0)))
 		expired = !now.Before(time.Unix(certificate.NotAfter, 0))
 	}
 	if network.stopped || now.Before(network.certAt) {
@@ -440,7 +465,7 @@ func (r *meshNativeRelay) certificate(ctx context.Context, control meshNativeCon
 
 	if !network.submittedAt.IsZero() {
 		// A request waits: Control delivers once a graph lists it.
-		delivery, ok, err := r.deliverCertificate(ctx, control, networkID, network, report.Certificate != nil)
+		delivery, ok, err := r.deliverCertificate(ctx, control, networkID, network, report.Certificate != nil, held)
 		switch {
 		case ok && delivery.Generation > network.heldBefore:
 			network.submittedAt, network.certFails = time.Time{}, 0
@@ -466,7 +491,7 @@ func (r *meshNativeRelay) certificate(ctx context.Context, control meshNativeCon
 	}
 	network.checkAt = now.Add(jittered(meshNativePoll))
 	// Read the certificate first: an answer may have been lost.
-	delivery, ok, err := r.deliverCertificate(ctx, control, networkID, network, report.Certificate != nil)
+	delivery, ok, err := r.deliverCertificate(ctx, control, networkID, network, report.Certificate != nil, held)
 	switch {
 	case errors.Is(err, vCore.ErrMeshNativeRefused):
 		// Not for this node's keys: request one.
@@ -492,13 +517,15 @@ func (r *meshNativeRelay) certificate(ctx context.Context, control meshNativeCon
 }
 
 // deliverCertificate gives the kernel Control's certificate; ok is false
-// while there is none. One the kernel holds already is not sent again.
-func (r *meshNativeRelay) deliverCertificate(ctx context.Context, control meshNativeControl, networkID string, network *meshNativeNetwork, holds bool) (delivery panel.MeshNativeDelivery, ok bool, err error) {
+// while there is none. One the kernel uses already is not sent again; held is
+// the generation it uses.
+func (r *meshNativeRelay) deliverCertificate(ctx context.Context, control meshNativeControl, networkID string, network *meshNativeNetwork, holds bool, held uint64) (delivery panel.MeshNativeDelivery, ok bool, err error) {
 	certificate, err := control.Certificate(ctx, networkID)
 	if err != nil || len(certificate) == 0 {
 		return delivery, false, err
 	}
-	if holds && bytes.Equal(network.delivered, certificate) {
+	known := holds && bytes.Equal(network.delivered, certificate)
+	if known && held >= network.delivery.Generation {
 		return network.delivery, true, nil
 	}
 	delivery, err = r.kernel.MeshNativeCertificate(ctx, networkID, certificate)
@@ -506,7 +533,9 @@ func (r *meshNativeRelay) deliverCertificate(ctx context.Context, control meshNa
 		return delivery, false, err
 	}
 	network.delivered, network.delivery = certificate, delivery
-	r.logger().WithField("network_id", networkID).WithField("generation", delivery.Generation).Info("Delivered the native mesh certificate")
+	if !known {
+		r.logger().WithField("network_id", networkID).WithField("generation", delivery.Generation).Info("Delivered the native mesh certificate")
+	}
 	return delivery, true, nil
 }
 
@@ -609,8 +638,20 @@ type meshNativeRenewal struct {
 }
 
 // renewAt is halfway from when a certificate is first seen to its end. It is
-// recorded, so that restarts do not move it.
-func (r *meshNativeRelay) renewAt(networkID string, generation uint64, notAfter time.Time) time.Time {
+// recorded, so that restarts do not move it, and kept in memory, so that it
+// stands when the record cannot be written. A time not before the end comes
+// from a clock that was wrong and is not used.
+func (r *meshNativeRelay) renewAt(network *meshNativeNetwork, networkID string, generation uint64, notAfter time.Time) time.Time {
+	now := r.now()
+	if !now.Before(notAfter) {
+		return now
+	}
+	valid := func(renewal meshNativeRenewal) bool {
+		return renewal.Generation == generation && renewal.RenewAt > 0 && renewal.RenewAt < notAfter.Unix()
+	}
+	if valid(network.renewal) {
+		return time.Unix(network.renewal.RenewAt, 0)
+	}
 	path := r.renewPath
 	if path == "" {
 		path = defaultMeshNativePath()
@@ -621,12 +662,13 @@ func (r *meshNativeRelay) renewAt(networkID string, generation uint64, notAfter 
 			record = map[string]meshNativeRenewal{}
 		}
 	}
-	if known, ok := record[networkID]; ok && known.Generation == generation {
+	if known := record[networkID]; valid(known) {
+		network.renewal = known
 		return time.Unix(known.RenewAt, 0)
 	}
-	now := r.now()
 	at := now.Add(notAfter.Sub(now) / 2)
-	record[networkID] = meshNativeRenewal{Generation: generation, RenewAt: at.Unix()}
+	network.renewal = meshNativeRenewal{Generation: generation, RenewAt: at.Unix()}
+	record[networkID] = network.renewal
 	raw, err := json.Marshal(record)
 	if err == nil {
 		if err = os.MkdirAll(filepath.Dir(path), 0o700); err == nil {

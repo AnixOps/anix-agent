@@ -307,7 +307,7 @@ func (n MeshNetwork) MeshHold(nativeKeys, native bool) (code, detail string) {
 		return MeshAlertInvalidKind, fmt.Sprintf("network kind %q is neither managed nor legacy", n.Kind)
 	case n.Managed() && !nativeKeys:
 		return MeshAlertNativeKeysUnsupported, "the kernel does not take native_keys, so it cannot keep this managed network to the operator's own nodes; update it"
-	case !native && n.NativeSection().State == MeshNativeActive:
+	case n.Managed() && !native && n.NativeSection().State == MeshNativeActive:
 		return MeshAlertNativeUnsupported, "the network runs the native protocol and the kernel does not take it; update it"
 	}
 	return "", ""

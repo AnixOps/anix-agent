@@ -312,13 +312,16 @@ func (c *meshComponent) applySnapshotContext(ctx context.Context, snapshot *agen
 		}
 	}
 	if same {
+		if c.relay != nil {
+			c.relay.configDelivered(false)
+		}
 		_, err = c.applyForwarding(ctx, nil, nil, vCore.MeshForwardingUnchanged)
 		return err
 	}
 	err = c.runLocked(ctx, member, candidate)
 	c.signal()
 	if c.relay != nil {
-		c.relay.configChanged()
+		c.relay.configDelivered(true)
 	}
 	if errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending) {
 		return nil

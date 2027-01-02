@@ -21,6 +21,9 @@ import (
 // meshNativeRPCTimeout bounds one call other than the graph watch.
 const meshNativeRPCTimeout = 30 * time.Second
 
+// meshNativePageMax is the largest graph page.
+const meshNativePageMax = 8192
+
 // MeshNative calls AgentMeshNative with one client certificate.
 type MeshNative struct {
 	client   *Client
@@ -129,9 +132,14 @@ func (m *MeshNative) GraphManifest(ctx context.Context, networkID string) ([]byt
 	return manifest, err
 }
 
-// GraphPages answers the pages of hashes (at most 512), by hash.
+// GraphPages answers the pages of hashes (at most 512), by hash. Any other or
+// larger page ends the call, so an answer is never larger than what was asked.
 func (m *MeshNative) GraphPages(ctx context.Context, networkID string, hashes []string) (map[string][]byte, error) {
-	pages := map[string][]byte{}
+	pages := make(map[string][]byte, len(hashes))
+	asked := make(map[string]bool, len(hashes))
+	for _, hash := range hashes {
+		asked[hash] = true
+	}
 	err := m.call(ctx, func(ctx context.Context, service agentv1pb.AgentMeshNativeClient, trailer *metadata.MD) error {
 		stream, err := service.GetGraphPages(ctx, &agentv1pb.GetGraphPagesRequest{NetworkId: networkID, Hashes: hashes})
 		if err != nil {
@@ -146,7 +154,12 @@ func (m *MeshNative) GraphPages(ctx context.Context, networkID string, hashes []
 				*trailer = stream.Trailer()
 				return err
 			}
-			pages[page.GetHash()] = page.GetData()
+			hash := page.GetHash()
+			if !asked[hash] || len(page.GetData()) > meshNativePageMax {
+				return errors.New("native mesh: Control sent a page that was not asked for or is too large")
+			}
+			delete(asked, hash)
+			pages[hash] = page.GetData()
 		}
 	})
 	return pages, err
