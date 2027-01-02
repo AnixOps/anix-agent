@@ -373,7 +373,7 @@ func (d *DataPlane) capabilities() []string {
 		names = append(names, agentcontrol.CapabilityPackageReports)
 	}
 	if d.config.Mesh != nil {
-		names = append(names, CapabilityMesh)
+		names = append(names, CapabilityMesh, agentcontrol.CapabilityMeshNative)
 	}
 	if d.config.Forward != nil {
 		names = append(names, agentcontrol.CapabilityForward)

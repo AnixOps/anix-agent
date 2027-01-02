@@ -194,6 +194,7 @@ func (c *Core) meshPutInputs(networks []panel.MeshNetwork, region json.RawMessag
 			regionRequest:      c.client.meshRegionRequestState.Load(),
 			regionInfo:         c.client.meshRegionInfo.Load(),
 			addressAllocations: c.client.meshAddressAllocations.Load(),
+			native:             c.client.meshNative.Load(),
 		},
 		takeRegion: c.client.meshRegionProbe.Load(),
 	}
@@ -301,7 +302,7 @@ func (c *Core) DoneMeshRegionRequest(ctx context.Context, id string) error {
 // meshSections are the optional parts of a network the kernel takes.
 type meshSections struct {
 	dns, dnsResolver, hostGroups, externalBridge, nativeKeys, paths, regionRequest, regionInfo bool
-	addressAllocations                                                                         bool
+	addressAllocations, native                                                                 bool
 }
 
 // meshBody is the PUT /v1/mesh body of networks: each flat network of the
@@ -318,7 +319,7 @@ type meshSections struct {
 func meshBody(networks []panel.MeshNetwork, take meshSections) map[string]any {
 	out := make([]map[string]any, 0, len(networks))
 	for _, n := range networks {
-		if code, _ := n.MeshHold(take.nativeKeys); code != "" {
+		if code, _ := n.MeshHold(take.nativeKeys, take.native); code != "" {
 			continue
 		}
 		// A network kept from the node's local configuration goes as it
@@ -330,7 +331,7 @@ func meshBody(networks []panel.MeshNetwork, take meshSections) map[string]any {
 			}
 			layered := make(map[string]any, len(config)+2)
 			for key, value := range config {
-				if key == "address_allocations" || key == "legacy_forwarding" {
+				if key == "address_allocations" || key == "legacy_forwarding" || key == "native" {
 					// These optional fields belong to Control's configuration.
 					continue
 				}
@@ -409,6 +410,10 @@ func meshBody(networks []panel.MeshNetwork, take meshSections) map[string]any {
 		}
 		if take.addressAllocations && n.Kind == panel.MeshKindManaged && present(n.AddressAllocations) {
 			config["address_allocations"] = n.AddressAllocations
+		}
+		// Only a managed network of a kernel that lists it takes native.
+		if take.native && present(n.Native) && (n.Kind == "" || n.Kind == panel.MeshKindManaged) {
+			config["native"] = n.Native
 		}
 		out = append(out, config)
 	}

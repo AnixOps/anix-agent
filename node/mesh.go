@@ -118,6 +118,10 @@ type meshComponent struct {
 	// data plane (tests set it).
 	sendReport func(*agentv1pb.PackageReport) error
 
+	// relay carries the native protocol between Control and the kernel;
+	// nil on a core without it.
+	relay *meshNativeRelay
+
 	wake    chan struct{}
 	stop    chan struct{}
 	stopped chan struct{}
@@ -131,10 +135,14 @@ func newMeshComponent(core vCore.Core) *meshComponent {
 	if !ok {
 		return nil
 	}
-	return &meshComponent{
+	component := &meshComponent{
 		core: applier, takeover: &mesh.Takeover{},
 		wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
 	}
+	if native, ok := core.(vCore.MeshNativeApplier); ok {
+		component.relay = newMeshNativeRelay(component, native)
+	}
+	return component
 }
 
 func (c *meshComponent) logger() *log.Entry {
@@ -162,6 +170,9 @@ func (c *meshComponent) attach(client *agentapi.Client) {
 	c.mu.Lock()
 	c.client = client
 	c.mu.Unlock()
+	if c.relay != nil {
+		c.relay.start(func() (meshNativeControl, error) { return client.MeshNative() })
+	}
 	go c.loop()
 }
 
@@ -173,6 +184,9 @@ func (c *meshComponent) close() {
 		c.mu.Unlock()
 		if started {
 			<-c.stopped
+		}
+		if c.relay != nil {
+			c.relay.close()
 		}
 	})
 }
@@ -218,7 +232,7 @@ func (c *meshComponent) retry() {
 	if member != nil && len(held) > 0 {
 		nativeKeys := c.core.MeshNativeKeysSupported()
 		for _, network := range member.Networks {
-			freed = freed || (held[network.ID] && !holdNow(network, nativeKeys))
+			freed = freed || (held[network.ID] && !holdNow(network, nativeKeys, c.nativeSupported()))
 		}
 	}
 	if legacyAlert != "" || keptRefused || (member != nil && (freed || errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending))) {
@@ -298,15 +312,27 @@ func (c *meshComponent) applySnapshotContext(ctx context.Context, snapshot *agen
 		}
 	}
 	if same {
+		if c.relay != nil {
+			c.relay.configDelivered(false)
+		}
 		_, err = c.applyForwarding(ctx, nil, nil, vCore.MeshForwardingUnchanged)
 		return err
 	}
 	err = c.runLocked(ctx, member, candidate)
 	c.signal()
+	if c.relay != nil {
+		c.relay.configDelivered(true)
+	}
 	if errors.Is(err, vCore.ErrMeshUnsupported) || errors.Is(err, errTakeoverPending) {
 		return nil
 	}
 	return err
+}
+
+// nativeSupported tells whether the running kernel takes the native protocol.
+func (c *meshComponent) nativeSupported() bool {
+	native, ok := c.core.(vCore.MeshNativeApplier)
+	return ok && native.MeshNativeSupported()
 }
 
 // errTakeoverPending holds the networks back while the existing program
@@ -450,11 +476,11 @@ func (c *meshComponent) runLocked(ctx context.Context, member *panel.Mesh, candi
 // admissible splits networks into those the kernel may run and those
 // it may not (MeshHold), by id.
 func (c *meshComponent) admissible(networks []panel.MeshNetwork) ([]panel.MeshNetwork, map[string]bool) {
-	nativeKeys := c.core.MeshNativeKeysSupported()
+	nativeKeys, native := c.core.MeshNativeKeysSupported(), c.nativeSupported()
 	var run []panel.MeshNetwork
 	held := map[string]bool{}
 	for _, network := range networks {
-		if code, detail := network.MeshHold(nativeKeys); code != "" {
+		if code, detail := network.MeshHold(nativeKeys, native); code != "" {
 			held[network.ID] = true
 			c.logger().WithField("network", network.ID).WithField("reason", code).Warn("Held back a mesh network: " + detail)
 			continue
@@ -490,6 +516,9 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 		status.Features = append(status.Features, panel.MeshFeatureLegacyKeep)
 	}
 	status.Features = append(status.Features, panel.MeshFeatureHold)
+	if _, ok := c.core.(vCore.MeshNativeApplier); ok {
+		status.Features = append(status.Features, panel.MeshFeatureNative)
+	}
 	// The kernel's own mesh capabilities, apart from the Agent's.
 	status.KernelFeatures = c.core.MeshKernelFeatures()
 	status.Held = onHold
@@ -516,7 +545,7 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 	if readErr == nil && c.core.MeshRegionProbeSupported() {
 		status.RegionProbe = state.RegionProbe
 	}
-	nativeKeys := c.core.MeshNativeKeysSupported()
+	nativeKeys, native := c.core.MeshNativeKeysSupported(), c.nativeSupported()
 	// residue: networks that ran a bridge on a kernel that took
 	// external_bridge, now read on one that does not (a downgrade). The
 	// newer kernel clears its rules when it exits; the older one does not
@@ -591,12 +620,16 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 			case keptRefused && keptIDs[network.ID]:
 				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertLegacyNetworkUnmanaged, Detail: legacyDetailRefused, Reason: panel.MeshLegacyReasonKernelRefused}}
 			case applyErr == nil && held[network.ID]:
-				code, detail := network.MeshHold(false)
+				code, detail := network.MeshHold(nativeKeys, native)
+				if code == "" {
+					// Held by an earlier kernel.
+					code, detail = network.MeshHold(false, false)
+				}
 				entry.Alerts = []panel.MeshAlert{{Code: code, Detail: detail}}
-			case applyErr == nil && holdNow(network, nativeKeys):
+			case applyErr == nil && holdNow(network, nativeKeys, native):
 				// Given while the kernel took native_keys; a restarted,
 				// older kernel does not get it again (meshBody).
-				code, detail := network.MeshHold(nativeKeys)
+				code, detail := network.MeshHold(nativeKeys, native)
 				entry.Alerts = []panel.MeshAlert{{Code: code, Detail: detail}}
 			case errors.Is(applyErr, vCore.ErrMeshUnsupported):
 				entry.Alerts = []panel.MeshAlert{{Code: panel.MeshAlertUnsupported, Detail: applyErr.Error()}}
@@ -625,7 +658,7 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 			}
 		}
 		// The kernel runs the network without the bridge it does not take.
-		if bridge && !notGiven && !residue[network.ID] && meshSent(network.ExternalBridge) && !held[network.ID] && !holdNow(network, nativeKeys) && !hasAlert(entry.Alerts, panel.MeshAlertExternalBridgeUnsupported) {
+		if bridge && !notGiven && !residue[network.ID] && meshSent(network.ExternalBridge) && !held[network.ID] && !holdNow(network, nativeKeys, native) && !hasAlert(entry.Alerts, panel.MeshAlertExternalBridgeUnsupported) {
 			entry.Alerts = append(entry.Alerts, panel.MeshAlert{
 				Code:   panel.MeshAlertExternalBridgeUnsupported,
 				Detail: "the kernel does not take external_bridge, so it runs this network without the bridge; update it",
@@ -633,7 +666,7 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 		}
 		// The kernel runs the network on default routing, without the
 		// custom paths it does not take.
-		if paths && !notGiven && (hasPaths(network.Routing) || (network.WaypointRelay && network.Role != "access")) && !held[network.ID] && !holdNow(network, nativeKeys) && !hasAlert(entry.Alerts, panel.MeshAlertPathsUnsupported) {
+		if paths && !notGiven && (hasPaths(network.Routing) || (network.WaypointRelay && network.Role != "access")) && !held[network.ID] && !holdNow(network, nativeKeys, native) && !hasAlert(entry.Alerts, panel.MeshAlertPathsUnsupported) {
 			entry.Alerts = append(entry.Alerts, panel.MeshAlert{
 				Code:   panel.MeshAlertPathsUnsupported,
 				Detail: "the kernel does not apply custom paths (mesh_paths), so it runs this network on default routing and does not serve as a waypoint; update it",
@@ -668,6 +701,9 @@ func (c *meshComponent) status(ctx context.Context) (status panel.MeshStatus, re
 		// holder, or the newer kernel's leftover rules, may still bridge.
 		if (lockHeld || residue[network.ID]) && string(entry.ExternalBridge) == "null" {
 			entry.ExternalBridge = nil
+		}
+		if c.relay != nil {
+			c.relay.annotate(network, &entry)
 		}
 		entry.StaticKey = keys[network.Name]
 		status.Networks = append(status.Networks, entry)
@@ -797,8 +833,8 @@ func hasAlert(alerts []panel.MeshAlert, code string) bool {
 }
 
 // holdNow tells whether the kernel as it runs now may not run network.
-func holdNow(network panel.MeshNetwork, nativeKeys bool) bool {
-	code, _ := network.MeshHold(nativeKeys)
+func holdNow(network panel.MeshNetwork, nativeKeys, native bool) bool {
+	code, _ := network.MeshHold(nativeKeys, native)
 	return code != ""
 }
 

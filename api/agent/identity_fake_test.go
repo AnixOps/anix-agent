@@ -130,6 +130,7 @@ func newFakeControl(t *testing.T, mode string, enrollment bool) *fakeControl {
 	if enrollment {
 		agentv1pb.RegisterAgentEnrollmentServer(fake.server, fake)
 	}
+	agentv1pb.RegisterAgentMeshNativeServer(fake.server, fakeMeshNative{control: fake})
 	go func() { _ = fake.server.Serve(listener) }()
 	t.Cleanup(fake.server.Stop)
 	return fake

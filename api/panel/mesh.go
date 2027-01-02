@@ -81,6 +81,9 @@ type MeshNetwork struct {
 	// AddressAllocations contains expiring observations for display on a
 	// managed network. The Agent leaves interpretation to the kernel.
 	AddressAllocations json.RawMessage `json:"address_allocations,omitempty"`
+	// Native is the native protocol section, on a managed network only; it
+	// goes only to a kernel that lists mesh_native_protocol_v1.
+	Native json.RawMessage `json:"native,omitempty"`
 	// Layered is a network kept from the node's local configuration: the
 	// kernel's layered configuration, sent as it is under the tag of ID.
 	// It never comes from the panel, and the flat fields above are then
@@ -274,6 +277,9 @@ type MeshNetworkStatus struct {
 	// target, via, state, unreachable, reason), passed on unchanged; the
 	// Agent does not read it.
 	Paths json.RawMessage `json:"paths,omitempty"`
+	// Native is the kernel's native protocol status (networks[].native),
+	// passed on; left out when the kernel gives none.
+	Native json.RawMessage `json:"native,omitempty"`
 	// HostGroups is the kernel's host group state (networks[].hostGroups[]:
 	// cidr, role, advertising, withheld), passed on unchanged; the Agent
 	// does not read it. Left out when the kernel gives none.
@@ -295,12 +301,14 @@ func (n MeshNetwork) Managed() bool {
 
 // MeshHold is why a network is not given to the kernel: an alert code
 // and its detail, or "" to give it.
-func (n MeshNetwork) MeshHold(nativeKeys bool) (code, detail string) {
+func (n MeshNetwork) MeshHold(nativeKeys, native bool) (code, detail string) {
 	switch {
 	case n.Kind != "" && n.Kind != MeshKindManaged && n.Kind != MeshKindLegacy:
 		return MeshAlertInvalidKind, fmt.Sprintf("network kind %q is neither managed nor legacy", n.Kind)
 	case n.Managed() && !nativeKeys:
 		return MeshAlertNativeKeysUnsupported, "the kernel does not take native_keys, so it cannot keep this managed network to the operator's own nodes; update it"
+	case n.Managed() && !native && n.NativeSection().State == MeshNativeActive:
+		return MeshAlertNativeUnsupported, "the network runs the native protocol and the kernel does not take it; update it"
 	}
 	return "", ""
 }

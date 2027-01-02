@@ -110,7 +110,7 @@ func TestMeshHold(t *testing.T) {
 		{"open", true, MeshAlertInvalidKind},
 		{"open", false, MeshAlertInvalidKind},
 	} {
-		code, detail := MeshNetwork{Kind: tc.kind}.MeshHold(tc.nativeKeys)
+		code, detail := MeshNetwork{Kind: tc.kind}.MeshHold(tc.nativeKeys, false)
 		if code != tc.want || (code != "") != (detail != "") {
 			t.Fatalf("kind %q, native_keys %v: %q %q", tc.kind, tc.nativeKeys, code, detail)
 		}
